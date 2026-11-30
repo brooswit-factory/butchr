@@ -5,7 +5,7 @@ describe("resource loop health", () => {
   test("starting, then failing past the threshold, then recovering", () => {
     let t = 0;
     const h = createResourceLoopHealth({ name: "github-issue", enabled: true, thresholdMs: 1_000, now: () => t, checkIntervalMs: 1e9 });
-    expect(h.report()).toEqual({ name: "github-issue", ok: false, state: "starting", lastSuccessAt: null, staleForMs: 0, enabled: true, consecutiveFailures: 0, lastError: null });
+    expect(h.report()).toEqual({ name: "github-issue", ok: false, state: "starting", lastSuccessAt: null, staleForMs: 0, enabled: true, consecutiveFailures: 0, lastError: null, fencedForMs: 0, lastFencedAt: null });
 
     t = 500; h.recordError(new Error("GitHub 401"));
     t = 1_500; h.recordError("rate limited");
@@ -13,6 +13,35 @@ describe("resource loop health", () => {
 
     t = 2_000; h.recordSuccess();
     expect(h.report()).toMatchObject({ ok: true, state: "ok", lastSuccessAt: new Date(2_000).toISOString(), consecutiveFailures: 0, lastError: { message: "rate limited" } });
+    h.stop();
+  });
+
+  test("FACTORY-1052: a fenced tick keeps the heartbeat fresh (the loop IS alive) while surfacing fencedForMs/lastFencedAt distinctly from an ordinary success", () => {
+    let t = 0;
+    const lines: string[] = [];
+    const h = createResourceLoopHealth({ name: "jira-work", enabled: true, thresholdMs: 1_000, now: () => t, checkIntervalMs: 1e9, log: (l) => lines.push(l) });
+
+    // The daemon's actual wiring (src/daemon/index.ts): a fenced tick calls
+    // onFenced() immediately followed by onPollSuccess() for that SAME tick.
+    // fencedForMs is a DURATION of the current streak, so it starts at 0 the
+    // instant fencing begins — lastFencedAt is what marks that it happened.
+    t = 100; h.recordFenced(); h.recordSuccess();
+    expect(h.report()).toMatchObject({ ok: true, state: "ok", consecutiveFailures: 0, fencedForMs: 0, lastFencedAt: new Date(100).toISOString() });
+
+    // Still fenced well past thresholdMs: ok stays true (the loop is alive),
+    // but fencedForMs keeps growing (since the streak started at t=100) and
+    // a loud log line fires exactly once on crossing the threshold.
+    t = 5_000; h.recordFenced(); h.recordSuccess();
+    expect(h.report()).toMatchObject({ ok: true, fencedForMs: 4_900, lastFencedAt: new Date(5_000).toISOString() });
+    expect(lines.filter((l) => l.includes("FENCED"))).toHaveLength(1);
+
+    t = 6_000; h.recordFenced(); h.recordSuccess();
+    expect(lines.filter((l) => l.includes("FENCED"))).toHaveLength(1); // no repeat spam every tick
+
+    // A genuinely observing tick (discovery actually ran) clears the streak,
+    // even though lastFencedAt is kept around as history.
+    t = 7_000; h.recordSuccess();
+    expect(h.report()).toMatchObject({ fencedForMs: 0, lastFencedAt: new Date(6_000).toISOString() });
     h.stop();
   });
 
