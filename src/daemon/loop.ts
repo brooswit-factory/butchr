@@ -1097,6 +1097,14 @@ export interface GenericLoopDeps<T> {
   onError?: (error: unknown) => void;
   /** Read-only operational inventory while rule observation is intentionally fenced. */
   onFencedPoll?: () => Promise<void>;
+  /**
+   * FACTORY-1052: called once per tick that completed FENCED, immediately
+   * before `onPollSuccess` — see `ResourceLoopHealth.recordFenced`'s own
+   * doc comment for why this is a distinct signal. Optional; omitted, a
+   * fenced tick remains indistinguishable from a genuinely observing one in
+   * `/health`, today's exact (silent) behaviour.
+   */
+  onFenced?: () => void;
   onPollSuccess?: () => void;
   /**
    * BUTCHR-57: called once per poll when the NOTIFY stage concludes without
@@ -1242,7 +1250,7 @@ export function runResourceLoop<T>(resourceType: ResourceType<T>, deps: GenericL
       // Intentional policy fencing completes the loop without observing or advancing its journal.
       if(deps.herd.ruleRuntime&&!deps.herd.ruleRuntime().canObserve(deps.ruleProvider)){
        if(deps.checkReconcileFailure)await deps.checkReconcileFailure(configuration.failures,[],configuration.running.filter(deps.ownsId));
-       await deps.onFencedPoll?.();deps.onPollSuccess?.();deps.onNotifySuccess?.();return {...previousRulesSnapshot,ruleLease,observed:false};
+       await deps.onFencedPoll?.();deps.onFenced?.();deps.onPollSuccess?.();deps.onNotifySuccess?.();return {...previousRulesSnapshot,ruleLease,observed:false};
       }
       const issues = await resourceType.discovery.search();
       const desired = desiredFrom(issues, resourceType);

@@ -2404,6 +2404,14 @@ const startIssueLoop = () => runResourceLoop(ruleResourceType, {
     console.error(`  loop error: ${(e as Error)?.message ?? e}`);
     jiraWorkHealth.recordError(e);
   },
+  // FACTORY-1052: DFO-78 sat unstaffed for ~5 hours after a review handback
+  // because `canObserve('jira-work')` stayed false the whole time — every
+  // tick took `runResourceLoop`'s fenced branch, which still calls
+  // `onPollSuccess` (the loop IS alive). `jiraWorkHealth.recordSuccess()`
+  // alone made that indistinguishable from genuinely healthy polling in
+  // `/health`'s `resourceLoops[]`. `onFenced` fires first so a fenced tick
+  // is counted as fenced, not silently folded into an ordinary success.
+  onFenced: () => jiraWorkHealth.recordFenced(),
   onPollSuccess: () => {
     loopHealth.recordSuccess();
     jiraWorkHealth.recordSuccess();

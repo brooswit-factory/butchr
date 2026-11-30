@@ -278,6 +278,23 @@ export interface ResourceLoopReport extends ComponentHealth {
   consecutiveFailures: number;
   /** The most recent poll failure, even if a success has followed it. */
   lastError: { at: string; message: string } | null;
+  /**
+   * FACTORY-1052: how long this loop has been continuously FENCED (rule
+   * authority's `canObserve()` false, so `runResourceLoop` never reached
+   * `discovery.search()`/`reconcileNow` this tick) — 0 whenever the most
+   * recent tick actually observed. `recordSuccess()` is still called on a
+   * fenced tick (see `src/daemon/loop.ts`'s own comment on that branch), so
+   * `ok`/`state`/`staleForMs` above report "fresh" the whole time a resource
+   * sits fenced — exactly the blind spot that let DFO-78 (FACTORY-1052)
+   * silently go unstaffed for ~5 hours after a review handback: the poll and
+   * notify heartbeats stayed green throughout, because fencing fires that
+   * SAME success callback, while admission/respawn were never attempted.
+   * This field exists to make that distinguishable from `/health` alone,
+   * without needing the authenticated rule/control status routes.
+   */
+  fencedForMs: number;
+  /** ISO timestamp this loop most recently completed a fenced (non-observing) tick, or null if it never has. */
+  lastFencedAt: string | null;
 }
 
 export interface LoopHealthOptions {
@@ -498,6 +515,14 @@ export interface ResourceLoopHealth {
   recordSuccess(): void;
   /** Call when a poll fails (runResourceLoop's onError). */
   recordError(error: unknown): void;
+  /**
+   * FACTORY-1052: call once per tick that completed FENCED — rule authority
+   * intentionally skipped discovery this tick, so `recordSuccess()` fires
+   * (the loop is alive) but no admission/respawn was attempted. Distinct
+   * from `recordError`: a fenced tick did not fail, it just observed
+   * nothing. Never call both for the same tick.
+   */
+  recordFenced(): void;
   report(): ResourceLoopReport;
   stop(): void;
 }
@@ -505,17 +530,57 @@ export interface ResourceLoopHealth {
 /** A `createLoopHealth` heartbeat plus the failure detail an operator needs to tell a broken resource type from a quiet one. */
 export function createResourceLoopHealth(opts: ResourceLoopHealthOptions): ResourceLoopHealth {
   const now = opts.now ?? Date.now;
+  const log = opts.log ?? (() => {});
   const heartbeat = createLoopHealth(opts);
   let consecutiveFailures = 0;
   let lastError: ResourceLoopReport["lastError"] = null;
+  // FACTORY-1052: `fencedSince` marks the start of the CURRENT continuous
+  // fenced streak (cleared the moment a real, observing tick succeeds);
+  // `lastFencedAt` is the last fenced tick ever, kept across streaks so a
+  // reader can see fencing happened even after it clears. `loudlyFenced`
+  // mirrors `createLoopHealth`'s own `loudlyStale` pattern — log once on the
+  // transition past `opts.thresholdMs`, not on every one of the 15s ticks.
+  let fencedSince: number | null = null;
+  let lastFencedAt: number | null = null;
+  let loudlyFenced = false;
+  // FACTORY-1052: `runResourceLoop`'s fenced branch calls `onFenced` then
+  // `onPollSuccess` for the SAME tick (src/daemon/index.ts wires both to
+  // this instance) — without this flag, the immediately-following
+  // `recordSuccess()` would clear `fencedSince` right back out, making
+  // `fencedForMs` read 0 forever. Set by `recordFenced()`, consumed by the
+  // very next `recordSuccess()` call so an UNRELATED later success (a
+  // genuinely observing tick) still clears the streak normally.
+  let suppressNextClear = false;
   return {
     recordSuccess() {
       consecutiveFailures = 0;
+      if (suppressNextClear) {
+        suppressNextClear = false;
+      } else {
+        fencedSince = null;
+        loudlyFenced = false;
+      }
       heartbeat.recordSuccess();
     },
     recordError(error) {
       consecutiveFailures++;
       lastError = { at: new Date(now()).toISOString(), message: String((error as Error)?.message ?? error) };
+    },
+    recordFenced() {
+      const at = now();
+      fencedSince ??= at;
+      lastFencedAt = at;
+      suppressNextClear = true;
+      if (!loudlyFenced && at - fencedSince >= opts.thresholdMs) {
+        loudlyFenced = true;
+        log(`  [health] ${opts.name} FENCED for ${fmtSecs(at - fencedSince)} — rule authority is skipping discovery/admission every tick; poll/notify heartbeats stay green regardless`);
+      }
+      // Self-sufficient on its own (a caller that only ever invokes
+      // `recordFenced()` still gets a live heartbeat) — `suppressNextClear`
+      // above is what keeps a REDUNDANT, immediately-following
+      // `recordSuccess()` call (today's actual wiring) from undoing the
+      // streak this same call just recorded.
+      heartbeat.recordSuccess();
     },
     report() {
       const [component] = heartbeat.status().components;
@@ -525,6 +590,8 @@ export function createResourceLoopHealth(opts: ResourceLoopHealthOptions): Resou
         ...(opts.disabledReason ? { disabledReason: opts.disabledReason } : {}),
         consecutiveFailures,
         lastError,
+        fencedForMs: fencedSince === null ? 0 : now() - fencedSince,
+        lastFencedAt: lastFencedAt === null ? null : new Date(lastFencedAt).toISOString(),
       };
     },
     stop: () => heartbeat.stop(),
