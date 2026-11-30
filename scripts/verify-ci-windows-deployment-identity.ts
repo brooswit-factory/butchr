@@ -123,7 +123,10 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(String(e instanceof Error ? e.stack ?? e.message : e));
-  process.exit(1);
-});
+// Only when run as a script — importing it (the generated load test does) must stay side-effect-free.
+if (import.meta.main) {
+  main().catch((e) => {
+    console.error(String(e instanceof Error ? e.stack ?? e.message : e));
+    process.exit(1);
+  });
+}
