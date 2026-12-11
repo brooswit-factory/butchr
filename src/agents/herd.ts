@@ -734,6 +734,8 @@ export class HerdrHerd implements Herd {
     return frozen;
   }
   private readonly lifecycles = new Map<string, ManagedHerdrLifecycle>();
+  /** FACTORY-1052 follow-up: last `ruleCensus().complete` value, so its own transition-only diagnostic logs an edge, never every tick. `null` until the first call. */
+  private lastRuleCensusComplete:boolean|null=null;
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly refused = new Map<string, { pane: string; provider: ManagedAgentProvider; refusal: SessionLimitRefusal }>();
   /** FACTORY-525: set by `resumeInPlaceExclusive` at each `"failed"` return point; see `lastResumeFailureDetail`'s own doc comment (`Herd` interface, above). */
@@ -1061,14 +1063,30 @@ export class HerdrHerd implements Herd {
 
   async ruleCensus():Promise<{ids:string[];complete:boolean}>{
     const {agents}=await this.herdr.agent.list();const counts=new Map<string,number>();let complete=true;
-    for(const agent of agents){const id=agentIdOfWorkspacePath(agent.cwd??null);if(!id){if(agent.name?.startsWith(AGENT_PREFIX))complete=false;continue;}counts.set(id,(counts.get(id)??0)+1);if(!agent.pane_id||agent.launch_pending)complete=false;}
+    // FACTORY-1052 follow-up: bounded, transition-only diagnostic for WHY a
+    // census came back incomplete — `inventoryComplete` (fed straight from
+    // this return value, src/control-panel/rule-runtime.ts's `captureCensus`)
+    // is a single GLOBAL flag gating `canObserve` for every provider/rule at
+    // once, so a single incomplete census here fences discovery/admission
+    // fleet-wide. Before this, there was no way to tell WHICH of the three
+    // conditions below fired, or for which worker, without reading raw
+    // Herdr state by hand during a live incident. `censusIncompleteReason`
+    // records only the FIRST condition/id that flips `complete` false in
+    // THIS call (never every offending id — stays bounded) and is logged
+    // ONLY on a true→false or false→true edge, mirroring the existing
+    // transition-only pattern in `createLoopHealth`'s STALE/recovered log
+    // lines — never per-tick, never a full agent/inventory dump, never a
+    // token or other secret (just a provider-qualified issue key).
+    let censusIncompleteReason:string|undefined;
+    for(const agent of agents){const id=agentIdOfWorkspacePath(agent.cwd??null);if(!id){if(agent.name?.startsWith(AGENT_PREFIX)){complete=false;censusIncompleteReason??=`unmapped butchr-prefixed agent pane (no issue id resolved from cwd)`;}continue;}counts.set(id,(counts.get(id)??0)+1);if(!agent.pane_id||agent.launch_pending){complete=false;censusIncompleteReason??=`${id}: ${!agent.pane_id?'no pane_id yet':'launch_pending'}`;}}
     for(const [id,count] of counts)if(count>1){
       const continuation=this.rollout?.workerKey===id?this.rollout.continuationSpec():undefined;
       const pair=agents.filter(a=>agentIdOfWorkspacePath(a.cwd??null)===id);
       const source=continuation&&pair.find(a=>a.pane_id===continuation.source.paneId),target=continuation&&pair.find(a=>a.pane_id===continuation.target.paneId);
-      if(!continuation||count!==2||pair.length!==2||!source||!target||source.cwd!==continuation.source.cwd||source.agent!==continuation.source.provider||nativeSessionHash(source.agent_session)!==continuation.source.sessionHash||target.cwd!==continuation.target.cwd||target.agent!=='claude'||target.workspace_id!==continuation.target.workspaceId||target.terminal_id!==continuation.target.terminalId||nativeSessionHash(target.agent_session)!==continuation.target.sessionHash)complete=false;
+      if(!continuation||count!==2||pair.length!==2||!source||!target||source.cwd!==continuation.source.cwd||source.agent!==continuation.source.provider||nativeSessionHash(source.agent_session)!==continuation.source.sessionHash||target.cwd!==continuation.target.cwd||target.agent!=='claude'||target.workspace_id!==continuation.target.workspaceId||target.terminal_id!==continuation.target.terminalId||nativeSessionHash(target.agent_session)!==continuation.target.sessionHash){complete=false;censusIncompleteReason??=`${id}: duplicate pane pair does not match an in-flight continuation`;}
     }
-    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;}
+    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;censusIncompleteReason??=`${id}: locally tracked lifecycle pane not corroborated by Herdr's live list (stale-entry candidate)`;}
+    if(complete!==this.lastRuleCensusComplete){if(this.lastRuleCensusComplete!==null)this.log?.(`  [census] inventory ${complete?'recovered: complete':'incomplete'}${complete?'':` — ${censusIncompleteReason??'reason not captured'}`}`);this.lastRuleCensusComplete=complete;}
     return {ids:[...counts.keys()],complete};
   }
 
