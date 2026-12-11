@@ -415,6 +415,55 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(await herd.paneFor(key)).toBe("replacement:p1");
   });
 
+  test("review finding (John 58387): A already gone and ONLY B visible by the time the corrective stop()'s own identity-pinned resolveCurrent() reads — B is still never touched or adopted", async () => {
+    // A variant of the coexisting-replacement case above: here A has
+    // fully disappeared by the time the corrective `stop()`'s own
+    // identity-pinned `resolveCurrent()` runs — only B is visible. Pinned
+    // to `a.pane_id === A`, that call matches nothing (B's pane_id
+    // differs), so `current` is undefined: no `pane.close()` is issued at
+    // all, and `.active` is simply cleared to `undefined` (the same
+    // unconditional clear `stop()` always does). B is neither closed nor
+    // adopted by this call either way.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-A-GONE-ONLY-B-VISIBLE-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const originalPane = f.agents[0]!.pane_id!;
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1-4: gone. Relative 5-6 (postcheck + retainCurrent's own
+    // peek): B visible. Relative 7 (retainCurrent's mutating
+    // resolveCurrent(), cwd-fallback): A alone — selects A, triggers the
+    // correction. Relative 8 (the corrective stop()'s OWN, identity-
+    // pinned resolveCurrent()): A has ALREADY disappeared — only B is
+    // visible. Relative 9+: B alone, settled.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 4) return [];
+      if (relative === 5 || relative === 6) return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+      if (relative === 7) return [{ pane_id: originalPane, cwd: spawnedCwd, agent: "claude" }];
+      return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(onStopped).not.toContain(key);
+    expect(f.closed).toEqual([]); // A was already gone when the corrective stop() looked — nothing matched, so pane.close() was never even called
+    expect(herd.trackedPaneId(key)).toBeUndefined(); // B still not adopted by this call — deferred, not lost
+
+    const after = await herd.ruleCensus();
+    expect(after.complete).toBe(true);
+    expect(after.ids).toContain(key);
+    expect(await herd.paneFor(key)).toBe("replacement:p1");
+  });
+
   test("review finding (John 58360, uncertain observations stay side-effect-free): a postcheck that comes back complete:false — even with the id itself absent — never reports a stop", async () => {
     // A DIFFERENT, unrelated worker (PENDING-ELSEWHERE-1) stays
     // launch_pending throughout — keeping the postcheck's own `complete`
