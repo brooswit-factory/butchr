@@ -93,7 +93,7 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(after.ids).not.toContain(key);
   });
 
-  test("review finding (Wroos Bit 58350): a replacement pane appearing between the grace-clearing census and the stop RPC itself — unchanged lease, protectStop false — is never actually stopped", async () => {
+  test("review findings (Wroos Bit 58350/58354): a replacement pane appearing between the grace-clearing census and the stop RPC itself — unchanged lease, protectStop false — is never destructively closed, though the stop sequence still completes", async () => {
     // The gap this closes is narrower than protectStop/lease churn (already
     // fixed and tested in fenced-dead-pane-cleanup.test.ts): here NEITHER
     // the lease NOR protectStop ever change — the only thing that changes
@@ -111,6 +111,21 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
     const spawnedCwd = f.agents[0]!.cwd!;
 
+    // Review finding (Wroos Bit 58354): `herd.spawn()` ITSELF makes several
+    // `agent.list()` calls internally (measured: 5, via drovr's own
+    // start/resolveCurrent flow) before this test ever installs an
+    // override — an earlier cut counted calls 1-2 as "the two
+    // reconcileDisabledRules census reads" using an ABSOLUTE counter, so
+    // those slots were already consumed by spawn() itself, the first
+    // reconcile tick landed on the replacement immediately, no dead-pane
+    // candidate was ever created, stop was never attempted, and every
+    // assertion passed for the wrong reason (vacuously — the >=3 check in
+    // particular is trivially satisfied by spawn()'s own 5 calls alone).
+    // `baseline` fixes this: every phase below is counted RELATIVE to the
+    // call count immediately after spawn, not from zero.
+    const baseline = f.listCallCount();
+    let stopAttemptReached = false;
+
     let now = 0;
     const policy: RuntimePolicy = {
       census() {}, generation: () => 1, scope: () => policy, prepare: (d) => d,
@@ -122,25 +137,40 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     };
     herd.ruleRuntime = () => policy;
 
-    // Calls 1-2 (the two reconcileDisabledRules ticks' own census reads):
-    // the pane is gone. Call 3+ (drovr's resolveCurrent() inside the
-    // stop() attempt the second tick triggers): a REPLACEMENT pane for the
-    // SAME cwd, a genuinely different pane_id — not merely "still gone".
-    f.setListOverride((call) => (call <= 2 ? [] : [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }]));
+    // Relative calls 1-2 (the two reconcileDisabledRules ticks' own census
+    // reads, each exactly one `agent.list()` call): the pane is gone.
+    // Relative call 3 (drovr's `resolveCurrent()` inside the stop()
+    // attempt the second tick's cleared grace window triggers — the ONLY
+    // other consumer of `agent.list()` in this sequence): a REPLACEMENT
+    // pane for the SAME cwd, a genuinely different pane_id — not merely
+    // "still gone". `stopAttemptReached` is set exactly there, an explicit,
+    // call-counting-independent signal that this is the call the stop
+    // attempt itself made, not an artifact of counting.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 2) return [];
+      stopAttemptReached = true;
+      return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+    });
 
     const onStopped: string[] = [];
-    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 1 — count=1
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 1 — count=1 (relative call 1: still gone)
     now += 61_000;
-    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 2 clears the grace window AND triggers the stop attempt — which races the replacement
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 2 (relative call 2: still gone) clears the grace window AND triggers the stop attempt (relative call 3), which races the replacement
 
-    expect(onStopped).not.toContain(key); // drovr's own identity match means the replacement pane is never touched and onStopped never fires for it
-    expect(f.listCallCount()).toBeGreaterThanOrEqual(3); // proves the stop attempt's own resolveCurrent() actually raced the replacement — not short-circuited before reaching it
-    // John (58353): "no destructive RPC" and "replacement tracking", not
-    // just absence of onStopped. `pane.close` is the one destructive RPC
-    // drovr's `stop()` can issue — confirm it was NEVER called on the
-    // replacement's pane_id (or at all, since the only candidate it could
-    // legitimately close is the OLD, already-gone pane, which was never a
-    // live pane_id to close either).
+    expect(stopAttemptReached).toBe(true); // explicit proof the stop attempt's own resolveCurrent() was actually reached — not short-circuited before it, and not inferred from a reusable absolute counter
+    // Measured, not assumed: `onStopped` DOES fire for `key` here — drovr's
+    // real `stop()` (read in 58319) never throws on a resolveCurrent()
+    // miss, it just skips `pane.close` and unconditionally clears
+    // `.active`, so `herd.stop()` resolves successfully either way and
+    // `reconcileDisabledRules` calls `onStopped` after any successful
+    // `herd.stop()` — regardless of whether a live pane was actually
+    // closed. `onStopped` therefore means "the stop SEQUENCE completed",
+    // never "a live pane was closed" — asserting its absence here (an
+    // earlier version of this test did) tests a property that was never
+    // true and is not what makes this safe. The real safety property —
+    // "no destructive RPC" — is `pane.close` never firing, checked below.
+    expect(onStopped).toContain(key);
     expect(f.closed).not.toContain("replacement:p1");
     expect(f.closed).toEqual([]);
     // Replacement tracking: once the live list keeps reporting the
