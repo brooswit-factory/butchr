@@ -65,23 +65,55 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
   if(!work){
    work=(async()=>{
     if(policy.protectStop(id,lease))return;
-    await herd.stop(id,lease);
-    // Review finding (Wroos Bit, PR #840, 58359/58356): drovr's real
-    // `stop()` (58319/58355) resolves successfully whether or not it
-    // actually found a matching pane to close — a bare "didn't throw" is
-    // not evidence a pane was closed, and `onStopped` is wired in
-    // production to an UNCONDITIONAL label purge (`purgeStoppedAgentLabels`,
-    // 58357) whose own premise is "a successful stop is authoritative
-    // evidence this daemon owned the pane". That premise fails exactly
-    // when a replacement appeared in the stop-attempt's own race window.
-    // One more fresh census, immediately after the stop attempt and
-    // before reporting it, closes that window down to the time between
-    // this call and the one `herd.stop()` just made — if the id is live
-    // again (the replacement, or anything else), this never reports a
-    // stop that didn't happen.
+    // Review finding (John, 58360): drovr's real `stop()` (58319/58355)
+    // unconditionally clears the lifecycle's own `.active` the instant
+    // it is called, whether or not it finds anything live to close — so
+    // merely suppressing the REPORT after the fact (the first cut of
+    // this fix, 58361) still lets a replacement's identity get cleared
+    // from this lifecycle's own bookkeeping. A fresh census immediately
+    // before the attempt — never attempting `herd.stop()` at all when
+    // the id is live again — is what actually preserves replacement
+    // state at the effect boundary.
+    //
+    // MUST check `deadLifecyclePaneIds`, NOT `ids`: `ruleCensus()`'s own
+    // lifecycle-staleness branch ADDS a stale id to `counts` (hence to
+    // `ids`) specifically so a still-dead candidate keeps being named —
+    // `ids.includes(id)` is therefore ALWAYS true for a genuine candidate
+    // regardless of whether a replacement exists, and checking it here
+    // would silently abort every real candidate (an earlier cut of this
+    // fix had exactly this bug — caught by direct testing, never shipped
+    // past draft). `deadLifecyclePaneIds` is the one field that actually
+    // answers "is the STALENESS condition still active for this id" —
+    // false the moment a replacement's own agents-array presence makes
+    // `counts.has(id)` true again, true for as long as it is genuinely,
+    // still only, the stale lifecycle claiming it.
+    //
+    // `complete` is NOT checked here: this exact id's own still-active
+    // staleness is what keeps the AGGREGATE `complete` false up to this
+    // point — demanding `complete:true` before ever attempting a stop
+    // would reject every genuine candidate too.
     if(herd.ruleCensus){
-     const recheck=await herd.ruleCensus();
-     if(recheck.ids.includes(id))return;
+     const precheck=await herd.ruleCensus();
+     if(!(precheck.deadLifecyclePaneIds??[]).includes(id))return;
+    }
+    await herd.stop(id,lease);
+    // Second check, AFTER the attempt and before reporting it: drovr's
+    // `stop()` resolves successfully whether or not it actually found a
+    // matching pane to close — a bare "didn't throw" is not evidence a
+    // pane was closed, and `onStopped` is wired in production to an
+    // UNCONDITIONAL label purge (`purgeStoppedAgentLabels`, 58357) whose
+    // own premise is "a successful stop is authoritative evidence this
+    // daemon owned the pane". Here `complete` IS required: by now this
+    // id's own lifecycle no longer claims a pane (`herd.stop()` just
+    // cleared it), so unlike the precheck, this id itself can no longer
+    // be the reason for an incomplete census — a `complete:false`
+    // postcheck therefore reflects a DIFFERENT, unrelated uncertainty
+    // (per John's 58360, an UNKNOWN, not a confirmed absence) and, like
+    // a thrown census (`DeadPaneGuard.reset()`, above), must stay
+    // side-effect-free rather than being treated as license to report.
+    if(herd.ruleCensus){
+     const postcheck=await herd.ruleCensus();
+     if(!postcheck.complete||postcheck.ids.includes(id))return;
     }
     await onStopped?.(id);
    })();

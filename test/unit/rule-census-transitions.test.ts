@@ -93,40 +93,7 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(after.ids).not.toContain(key);
   });
 
-  test("review findings (Wroos Bit 58350/58354): a replacement pane appearing between the grace-clearing census and the stop RPC itself — unchanged lease, protectStop false — is never destructively closed, though the stop sequence still completes", async () => {
-    // The gap this closes is narrower than protectStop/lease churn (already
-    // fixed and tested in fenced-dead-pane-cleanup.test.ts): here NEITHER
-    // the lease NOR protectStop ever change — the only thing that changes
-    // is Herdr's own live agent list, between the census RPC that decided
-    // "still dead, clear to stop" and the SEPARATE, later RPC drovr's real
-    // `ManagedHerdrLifecycle.stop()` makes to re-resolve current identity
-    // right before acting (see `resolveCurrent()`, read in comment 58319).
-    // Driven through `reconcileDisabledRules` itself (the real production
-    // call path), against a REAL `HerdrHerd`/drovr lifecycle — not a bare
-    // Herd mock — so this is the actual code making the actual RPC
-    // sequence, not a simulation of it.
-    const f = fakeHerdr();
-    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
-    const key = "FIXTURE-REPLACED-1";
-    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
-    const spawnedCwd = f.agents[0]!.cwd!;
-
-    // Review finding (Wroos Bit 58354): `herd.spawn()` ITSELF makes several
-    // `agent.list()` calls internally (measured: 5, via drovr's own
-    // start/resolveCurrent flow) before this test ever installs an
-    // override — an earlier cut counted calls 1-2 as "the two
-    // reconcileDisabledRules census reads" using an ABSOLUTE counter, so
-    // those slots were already consumed by spawn() itself, the first
-    // reconcile tick landed on the replacement immediately, no dead-pane
-    // candidate was ever created, stop was never attempted, and every
-    // assertion passed for the wrong reason (vacuously — the >=3 check in
-    // particular is trivially satisfied by spawn()'s own 5 calls alone).
-    // `baseline` fixes this: every phase below is counted RELATIVE to the
-    // call count immediately after spawn, not from zero.
-    const baseline = f.listCallCount();
-    let stopAttemptReached = false;
-
-    let now = 0;
+  function buildPolicy(): RuntimePolicy {
     const policy: RuntimePolicy = {
       census() {}, generation: () => 1, scope: () => policy, prepare: (d) => d,
       canObserve: () => false, canAdmit: () => true, canSpawn: () => true,
@@ -135,43 +102,81 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
       canNotify: () => true, ignoreNotification: () => false, notificationContext: () => undefined,
       noticeDisposition: () => "deliver",
     };
-    herd.ruleRuntime = () => policy;
+    return policy;
+  }
 
-    // Relative calls 1-2 (the two reconcileDisabledRules ticks' own census
-    // reads, each exactly one `agent.list()` call): the pane is gone.
-    // Relative call 3 (drovr's `resolveCurrent()` inside the stop()
-    // attempt the second tick's cleared grace window triggers — the ONLY
-    // other consumer of `agent.list()` in this sequence): a REPLACEMENT
-    // pane for the SAME cwd, a genuinely different pane_id — not merely
-    // "still gone". `stopAttemptReached` is set exactly there, an explicit,
-    // call-counting-independent signal that this is the call the stop
-    // attempt itself made, not an artifact of counting.
+  test("review finding (John 58360, defense layer 1): a replacement already visible right before the attempt means herd.stop() is never even called — preserving the lifecycle's own state", async () => {
+    // `herd.spawn()` ITSELF makes several `agent.list()` calls internally
+    // (measured: 5, via drovr's own start/resolveCurrent flow) before this
+    // test installs an override — count everything below RELATIVE to a
+    // baseline captured right after spawn (58354's own finding: an
+    // absolute counter made an earlier cut of this test vacuous).
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-REPLACED-PRECHECK-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+    let stopCalls = 0;
+    const realStop = herd.stop.bind(herd);
+    herd.stop = async (...args: Parameters<typeof herd.stop>) => { stopCalls++; return realStop(...args); };
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative calls 1-2: the two reconcileDisabledRules ticks' own census
+    // reads — pane gone. Relative call 3: the PRECHECK the second tick's
+    // cleared grace window makes, immediately before it would call
+    // herd.stop() — a replacement is ALREADY visible here, before
+    // herd.stop() (and therefore drovr's own lifecycle-clearing stop())
+    // is ever invoked at all.
+    f.setListOverride((call) => (call - baseline <= 2 ? [] : [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }]));
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(f.listCallCount() - baseline).toBe(3); // exactly the two census reads plus the one precheck — proves herd.stop()'s own resolveCurrent() (which would be a 4th call) never ran
+    expect(stopCalls).toBe(0); // herd.stop() itself was never invoked — the lifecycle's .active is never touched for the live replacement
+    expect(onStopped).not.toContain(key);
+    expect(f.closed).toEqual([]);
+  });
+
+  test("review finding (John 58356/58359, defense layer 2): a replacement appearing strictly during the stop RPC's own resolveCurrent() is never destructively closed or reported", async () => {
+    // Here the precheck (relative call 3) still sees "gone" — so
+    // herd.stop() IS attempted — and the replacement appears only at
+    // relative call 4, drovr's own `resolveCurrent()` inside that stop()
+    // attempt (the ONLY other consumer of `agent.list()` in this
+    // sequence), racing the actual RPC drovr issues right before acting.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-REPLACED-POSTCHECK-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+    let stopAttemptReached = false;
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
     f.setListOverride((call) => {
       const relative = call - baseline;
-      if (relative <= 2) return [];
-      stopAttemptReached = true;
+      if (relative <= 3) return []; // the two census reads + the precheck: still gone
+      stopAttemptReached = true; // relative call 4+: drovr's own resolveCurrent() inside stop(), and the postcheck after it
       return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
     });
 
     const onStopped: string[] = [];
-    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 1 — count=1 (relative call 1: still gone)
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
     now += 61_000;
-    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 2 (relative call 2: still gone) clears the grace window AND triggers the stop attempt (relative call 3), which races the replacement
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
 
-    expect(stopAttemptReached).toBe(true); // explicit proof the stop attempt's own resolveCurrent() was actually reached — not short-circuited before it, and not inferred from a reusable absolute counter
-    // Fix (Wroos Bit 58356/58359): drovr's real `stop()` (58319/58355)
-    // resolves successfully whether or not it found a matching pane to
-    // close, so `reconcileDisabledRules` now does ONE more fresh census
-    // immediately after the stop attempt, before reporting it — if the id
-    // is live again (this replacement, or anything else), `onStopped`
-    // never fires. `onStopped` is wired in production to an unconditional
-    // label purge (`purgeStoppedAgentLabels`, 58357) whose own premise is
-    // "a successful stop is authoritative evidence this daemon owned the
-    // pane" — that premise must actually hold before this fires, not just
-    // "herd.stop() didn't throw".
-    expect(onStopped).not.toContain(key);
+    expect(stopAttemptReached).toBe(true); // explicit, call-counting-independent proof the stop attempt's own resolveCurrent() was genuinely reached
+    expect(onStopped).not.toContain(key); // the postcheck catches the replacement and never reports a stop that didn't happen
     expect(f.closed).not.toContain("replacement:p1");
-    expect(f.closed).toEqual([]);
+    expect(f.closed).toEqual([]); // drovr's own identity match means the replacement pane is never destructively closed either
+
     // Replacement tracking: once the live list keeps reporting the
     // replacement pane (no longer racing — steady state), a fresh census
     // correctly re-adopts it as `key`'s current worker, proving the
@@ -181,5 +186,39 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     const after = await herd.ruleCensus();
     expect(after.complete).toBe(true);
     expect(after.ids).toContain(key);
+  });
+
+  test("review finding (John 58360, uncertain observations stay side-effect-free): a postcheck that comes back complete:false — even with the id itself absent — never reports a stop", async () => {
+    // A DIFFERENT, unrelated worker (PENDING-ELSEWHERE-1) stays
+    // launch_pending throughout — keeping the postcheck's own `complete`
+    // false for a reason that has nothing to do with the id being
+    // cleaned up here. Per John's 58360: an incomplete observation is an
+    // UNKNOWN, not a confirmed absence, and must stay side-effect-free
+    // exactly like a thrown census already does — never selectively
+    // trusted just because the ONE id we care about happens to be absent
+    // from that same uncertain snapshot.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-UNCERTAIN-POSTCHECK-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative calls 1-3 (both census reads + the precheck): the id is
+    // gone, and no unrelated noise yet. Relative call 4+ (drovr's
+    // resolveCurrent() inside stop(), and the postcheck after it): the id
+    // stays gone, but an unrelated pending worker now makes the snapshot
+    // incomplete.
+    f.setListOverride((call) => (call - baseline <= 3 ? [] : [{ name: "butchr-pending-elsewhere", cwd: join(workspaceRoot(), "PENDING-ELSEWHERE-1"), launch_pending: true }]));
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(onStopped).not.toContain(key); // the id itself is absent, but the postcheck's own complete:false means this is still not reported
+    expect(f.closed).toEqual([]);
   });
 });
