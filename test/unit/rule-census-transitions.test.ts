@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { HerdrHerd } from "../../src/agents/herd.js";
+import { reconcileDisabledRules } from "../../src/control-panel/reconcile-disabled-rules.js";
+import type { RuntimePolicy } from "../../src/control-panel/rule-runtime.js";
 import { workspaceRoot } from "../../src/agents/workspace.js";
 import { join } from "node:path";
 import { processProviderAvailability } from "@brooswit/drovr";
@@ -28,9 +30,11 @@ function fakeHerdr() {
   const agents: Array<{ name?: string; pane_id?: string; cwd?: string; workspace_id?: string; agent?: string; launch_pending?: boolean }> = [];
   let createdCwd: string | undefined;
   const createdWorkspaceId = "w9";
+  let listCallCount = 0;
+  let listOverride: ((call: number) => Array<{ name?: string; pane_id?: string; cwd?: string; workspace_id?: string; agent?: string; launch_pending?: boolean }> | undefined) | undefined;
   const client = {
     agent: {
-      list: async () => ({ agents: agents.slice() }),
+      list: async () => { listCallCount++; const override = listOverride?.(listCallCount); return { agents: (override ?? agents).slice() }; },
       start: async (p: any) => { agents.push({ name: p.name, pane_id: p.pane_id, ...(createdCwd !== undefined ? { cwd: createdCwd } : {}), workspace_id: createdWorkspaceId, agent: "claude" }); },
     },
     pane: {
@@ -44,7 +48,7 @@ function fakeHerdr() {
       reportMetadata: async () => ({}),
     },
   };
-  return { client: client as any, agents };
+  return { client: client as any, agents, setListOverride: (fn: typeof listOverride) => { listOverride = fn; }, listCallCount: () => listCallCount };
 }
 
 describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane proven gone recovers (FACTORY-1052 follow-up)", () => {
@@ -86,5 +90,49 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     const after = await herd.ruleCensus();
     expect(after.complete).toBe(true);
     expect(after.ids).not.toContain(key);
+  });
+
+  test("review finding (Wroos Bit 58350): a replacement pane appearing between the grace-clearing census and the stop RPC itself — unchanged lease, protectStop false — is never actually stopped", async () => {
+    // The gap this closes is narrower than protectStop/lease churn (already
+    // fixed and tested in fenced-dead-pane-cleanup.test.ts): here NEITHER
+    // the lease NOR protectStop ever change — the only thing that changes
+    // is Herdr's own live agent list, between the census RPC that decided
+    // "still dead, clear to stop" and the SEPARATE, later RPC drovr's real
+    // `ManagedHerdrLifecycle.stop()` makes to re-resolve current identity
+    // right before acting (see `resolveCurrent()`, read in comment 58319).
+    // Driven through `reconcileDisabledRules` itself (the real production
+    // call path), against a REAL `HerdrHerd`/drovr lifecycle — not a bare
+    // Herd mock — so this is the actual code making the actual RPC
+    // sequence, not a simulation of it.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-REPLACED-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const spawnedCwd = f.agents[0]!.cwd!;
+
+    let now = 0;
+    const policy: RuntimePolicy = {
+      census() {}, generation: () => 1, scope: () => policy, prepare: (d) => d,
+      canObserve: () => false, canAdmit: () => true, canSpawn: () => true,
+      spawnFailed() {}, spawnSucceeded() {}, spawnObservedExisting() {},
+      disabledWorkers: () => [], protectStop: () => false, protectRespawn: () => false,
+      canNotify: () => true, ignoreNotification: () => false, notificationContext: () => undefined,
+      noticeDisposition: () => "deliver",
+    };
+    herd.ruleRuntime = () => policy;
+
+    // Calls 1-2 (the two reconcileDisabledRules ticks' own census reads):
+    // the pane is gone. Call 3+ (drovr's resolveCurrent() inside the
+    // stop() attempt the second tick triggers): a REPLACEMENT pane for the
+    // SAME cwd, a genuinely different pane_id — not merely "still gone".
+    f.setListOverride((call) => (call <= 2 ? [] : [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }]));
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 1 — count=1
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 2 clears the grace window AND triggers the stop attempt — which races the replacement
+
+    expect(onStopped).not.toContain(key); // drovr's own identity match means the replacement pane is never touched and onStopped never fires for it
+    expect(f.listCallCount()).toBeGreaterThanOrEqual(3); // proves the stop attempt's own resolveCurrent() actually raced the replacement — not short-circuited before reaching it
   });
 });
