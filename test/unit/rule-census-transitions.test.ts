@@ -360,6 +360,61 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(herd.trackedPaneId(key)).toBeUndefined(); // the corrective stop() cleared it once resolveCurrent() actually selected the excluded pane
   });
 
+  test("review finding (John 58383): a genuine replacement B visible alongside the excluded A during the corrective stop() is never closed, even though it isn't adopted in this same call", async () => {
+    // By the time the corrective `lifecycle.stop()` runs, `.active` is
+    // already `excludePaneId` (A) — its own internal `resolveCurrent()`
+    // is therefore identity-PINNED to A, not cwd-fallback, so a genuinely
+    // co-resident replacement B must be ignored entirely: never matched,
+    // never closed. This test makes B real (not an empty list) at exactly
+    // that moment, to prove it.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-COEXISTING-REPLACEMENT-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const originalPane = f.agents[0]!.pane_id!;
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1-4: gone (both census ticks + precheck + stop()'s own
+    // resolveCurrent() — a clean death). Relative 5 (the postcheck) and 6
+    // (retainCurrent's own peek): a genuine replacement B is visible.
+    // Relative 7 (retainCurrent's mutating resolveCurrent(), cwd-fallback
+    // since `.active` is undefined going in): A ALONE is visible — this
+    // is what selects A and triggers the corrective `stop()`. Relative 8
+    // (that corrective `stop()`'s OWN, identity-PINNED `resolveCurrent()`):
+    // BOTH A and B are visible together — B must survive untouched.
+    // Relative 9+: B alone, settled — proving B's identity, though not
+    // adopted by this call, was never corrupted and self-heals normally.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 4) return [];
+      if (relative === 5 || relative === 6) return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+      if (relative === 7) return [{ pane_id: originalPane, cwd: spawnedCwd, agent: "claude" }];
+      if (relative === 8) return [{ pane_id: originalPane, cwd: spawnedCwd, agent: "claude" }, { pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+      return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(onStopped).not.toContain(key);
+    expect(f.closed).toEqual([originalPane]); // only A was ever closed — B, co-resident at that exact moment, was never matched or touched
+    expect(herd.trackedPaneId(key)).toBeUndefined(); // B is not adopted by THIS call — deferred, not lost (see herd.ts's own doc comment on why re-resolving here would risk a HandoffBlocked ambiguity instead)
+
+    // Self-heals normally on the next fresh, unambiguous read: once only B
+    // remains, a plain census re-adopts it exactly like any other
+    // untracked-but-live pane would.
+    const after = await herd.ruleCensus();
+    expect(after.complete).toBe(true);
+    expect(after.ids).toContain(key);
+    expect(await herd.paneFor(key)).toBe("replacement:p1");
+  });
+
   test("review finding (John 58360, uncertain observations stay side-effect-free): a postcheck that comes back complete:false — even with the id itself absent — never reports a stop", async () => {
     // A DIFFERENT, unrelated worker (PENDING-ELSEWHERE-1) stays
     // launch_pending throughout — keeping the postcheck's own `complete`

@@ -2224,6 +2224,28 @@ export class HerdrHerd implements Herd {
    * undefined` guarantees the net result: `excludePaneId` can never be
    * left as this lifecycle's tracked current pane when this method
    * returns.
+   *
+   * Follow-up question (John, 58383): could this corrective `stop()`
+   * close, or otherwise disturb, a genuine replacement B that's ALSO
+   * visible by then? No — at the moment this corrective `stop()` runs,
+   * `.active` is already `excludePaneId` (that's exactly why it's
+   * triggered), so the `resolveCurrent()` INSIDE `stop()` takes the
+   * identity-PINNED branch (`agents.find(a => a.pane_id ===
+   * this.active.paneId && ...)`), not the cwd-fallback one — it looks for
+   * `excludePaneId` specifically and ignores every other entry at that
+   * cwd. B is therefore never matched, never closed, and never touched.
+   * What IS true: B's identity is not adopted by this same call either —
+   * after the corrective `stop()`, `.active` is `undefined`, and this
+   * method returns without a further re-resolve. Re-resolving immediately
+   * would itself take the cwd-fallback branch, which (if BOTH A and B are
+   * still simultaneously listed at that exact instant) finds TWO matches
+   * and throws `HandoffBlocked` on the ambiguity — a real failure mode
+   * belonging to `ManagedHerdrLifecycle` itself, not one this method
+   * should paper over by guessing which of two co-resident panes is
+   * "right". B's identity is therefore deferred, not lost: it self-heals
+   * exactly like any other untracked-but-live pane does, the next time
+   * ANY caller's `resolveCurrent()` runs against a cwd that by then holds
+   * only B.
    */
   async retainCurrent(issue: string, excludePaneId?: string): Promise<void> {
     const { agents } = await this.herdr.agent.list();
