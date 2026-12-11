@@ -47,11 +47,27 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
  // dead (the guard's `observe` only returns ids present in the candidate
  // set it was just handed) — a pane that reappeared, or a newer lifecycle
  // that now corroborates it, simply never arrives here; see
- // `dead-pane-guard.ts`'s own doc comment for why that is enough.
+ // `dead-pane-guard.ts`'s own doc comment for why that is enough to bind
+ // the DECISION. Review finding (Wroos Bit, PR #840): the decision alone
+ // is not enough to bind the ACTION — the original cut called the
+ // UNLEASED `herd.stop(id)`, the same bypass `withRuleLease` reserves for
+ // an explicit human/operator stop, which skips `policy.protectStop`
+ // entirely. A lifecycle that became current again (or newly protected —
+ // mid-handoff, a fresh lease, anything `protectStop` exists to guard)
+ // in the gap between this observation and the actual RPC was therefore
+ // identity-bound at the drovr pane layer (confirmed separately — see
+ // 58319) but NOT at the rule-authority layer. Passing `lease` here puts
+ // this exactly on the same footing as the disabled-workers loop just
+ // above: `protectStop` is re-checked, under the CURRENT policy/lease, at
+ // the moment of action, not the moment of decision.
  for(const id of deadPaneGuard.observe(deadLifecyclePaneIds.filter(owns),now())){
   let work=pending.get(id);
   if(!work){
-   work=(async()=>{await herd.stop(id);await onStopped?.(id);})();
+   work=(async()=>{
+    if(policy.protectStop(id,lease))return;
+    await herd.stop(id,lease);
+    await onStopped?.(id);
+   })();
    pending.set(id,work);
   }
   try{await work;}catch(error){failures.push({id,stage:'stop',error});}

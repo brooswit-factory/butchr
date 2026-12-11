@@ -28,12 +28,14 @@ interface Widget {
 
 type Census = { ids: string[]; complete: boolean; deadLifecyclePaneIds?: readonly string[] };
 
-function fakeHerd(census: () => Census, ruleRuntime: () => RuntimePolicy): Herd & { stopped: string[]; spawned: string[] } {
+function fakeHerd(census: () => Census, ruleRuntime: () => RuntimePolicy): Herd & { stopped: string[]; spawned: string[]; stopCalls: Array<{ id: string; leased: boolean }> } {
   const spawned: string[] = [];
   const stopped: string[] = [];
+  const stopCalls: Array<{ id: string; leased: boolean }> = [];
   return {
     spawned,
     stopped,
+    stopCalls,
     ruleRuntime,
     async ruleCensus() {
       return census();
@@ -47,8 +49,9 @@ function fakeHerd(census: () => Census, ruleRuntime: () => RuntimePolicy): Herd 
     async spawn(sp) {
       spawned.push(sp.key);
     },
-    async stop(i) {
+    async stop(i, lease) {
       stopped.push(i);
+      stopCalls.push({ id: i, leased: lease !== undefined });
     },
     async paneFor() {
       return null;
@@ -62,11 +65,11 @@ function fakeHerd(census: () => Census, ruleRuntime: () => RuntimePolicy): Herd 
   };
 }
 
-function fakeRuntimePolicy(): RuntimePolicy {
+function fakeRuntimePolicy(protectStop: (id: string, lease: number) => boolean = () => false): RuntimePolicy {
   return {
     census() {},
     generation: () => 1,
-    scope: () => fakeRuntimePolicy(),
+    scope: () => fakeRuntimePolicy(protectStop),
     prepare: (desired) => desired,
     canObserve: () => false, // permanently fenced in every case below
     canAdmit: () => true,
@@ -75,7 +78,7 @@ function fakeRuntimePolicy(): RuntimePolicy {
     spawnSucceeded() {},
     spawnObservedExisting() {},
     disabledWorkers: () => [],
-    protectStop: () => false,
+    protectStop,
     protectRespawn: () => false,
     canNotify: () => true,
     ignoreNotification: () => false,
@@ -205,5 +208,35 @@ describe("fenced dead-pane cleanup — the real scheduler, John's exact positive
     now += 61_000;
     await reconcileDisabledRules(herd, () => true, undefined, tickNow); // observation 4: missing again, >=60s after observation 3 — two new consecutive successful observations now exist
     expect(herd.stopped).toContain("DEAD-2"); // only now
+  });
+
+  test("showstopper fix (review finding, Wroos Bit 58341): a replacement/hold appearing between the final observation and the stop RPC is rule-authority identity-bound, not just pane identity-bound", async () => {
+    // The original cut called the UNLEASED `herd.stop(id)` for dead-pane
+    // cleanup — the same bypass `withRuleLease` reserves for an explicit
+    // human/operator stop, which skips `policy.protectStop` entirely. A
+    // drovr-level pane-identity check (verified separately, 58319) proves
+    // the wrong PANE is never closed, but says nothing about whether the
+    // id became newly protected (mid-handoff, a fresh lease, anything
+    // `protectStop` exists to guard) in the gap between the guard's final
+    // confirming observation and the actual stop() call. `protectStop`
+    // here models exactly that: it starts false (so the guard can
+    // legitimately track the id across its grace window) and flips true
+    // right as the stop attempt itself is evaluated, standing in for a
+    // hold that appeared in that exact gap.
+    let protectNow = false;
+    const herd = fakeHerd(
+      () => ({ ids: [], complete: false, deadLifecyclePaneIds: ["PROTECTED-1"] }),
+      () => fakeRuntimePolicy((id) => id === "PROTECTED-1" && protectNow)
+    );
+    let now = 0;
+    const tickNow = () => now;
+
+    await reconcileDisabledRules(herd, () => true, undefined, tickNow); // observation 1
+    now += 61_000;
+    protectNow = true; // the hold/replacement appears before the grace-clearing final observation's stop attempt
+    await reconcileDisabledRules(herd, () => true, undefined, tickNow); // observation 2 clears the grace window — but protectStop now guards the actual stop
+
+    expect(herd.stopped).not.toContain("PROTECTED-1"); // protectStop under the current lease must block the RPC itself, not just the drovr pane match
+    expect(herd.stopCalls.every((c) => c.id !== "PROTECTED-1" || c.leased)).toBe(true); // if it's ever called at all for this id, it must carry the lease — never the unleased bypass
   });
 });
