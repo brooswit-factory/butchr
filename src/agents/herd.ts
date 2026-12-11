@@ -93,7 +93,18 @@ export interface StaleAgent {
 /** What the reconcile loop needs from herdr. Abstracted so it fakes cleanly in tests. */
 export interface Herd {
   ruleRuntime?:()=>RuntimePolicy;
-  ruleCensus?():Promise<{ids:string[];complete:boolean}>;
+  /**
+   * FACTORY-1052 follow-up: `deadLifecyclePaneIds` names ids whose own
+   * locally-tracked lifecycle (`HerdrHerd`'s private `lifecycles` map)
+   * claims a live pane that THIS SAME fresh, successful snapshot's agent
+   * list does not corroborate — i.e. condition (c) from the ticket's own
+   * analysis, in isolation from (a) (no pane_id yet / launch_pending) and
+   * (b) (a duplicate-id continuation pair) which never appear here. Always
+   * a subset of the ids `complete=false` can be attributed to. Optional;
+   * a `Herd` without it (every fixture before this ticket) simply never
+   * offers any dead-pane cleanup candidates.
+   */
+  ruleCensus?():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds?:readonly string[]}>;
   frozen?(ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Issues that currently have a butchr-managed agent running. */
   runningIssues(): Promise<string[]>;
@@ -1061,7 +1072,7 @@ export class HerdrHerd implements Herd {
     return map;
   }
 
-  async ruleCensus():Promise<{ids:string[];complete:boolean}>{
+  async ruleCensus():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds:readonly string[]}>{
     const {agents}=await this.herdr.agent.list();const counts=new Map<string,number>();let complete=true;
     // FACTORY-1052 follow-up: bounded, transition-only diagnostic for WHY a
     // census came back incomplete — `inventoryComplete` (fed straight from
@@ -1085,9 +1096,19 @@ export class HerdrHerd implements Herd {
       const source=continuation&&pair.find(a=>a.pane_id===continuation.source.paneId),target=continuation&&pair.find(a=>a.pane_id===continuation.target.paneId);
       if(!continuation||count!==2||pair.length!==2||!source||!target||source.cwd!==continuation.source.cwd||source.agent!==continuation.source.provider||nativeSessionHash(source.agent_session)!==continuation.source.sessionHash||target.cwd!==continuation.target.cwd||target.agent!=='claude'||target.workspace_id!==continuation.target.workspaceId||target.terminal_id!==continuation.target.terminalId||nativeSessionHash(target.agent_session)!==continuation.target.sessionHash){complete=false;censusIncompleteReason??=`${id}: duplicate pane pair does not match an in-flight continuation`;}
     }
-    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;censusIncompleteReason??=`${id}: locally tracked lifecycle pane not corroborated by Herdr's live list (stale-entry candidate)`;}
+    // FACTORY-1052 follow-up: `deadLifecyclePaneIds` isolates condition (c)
+    // ALONE (never (a)'s no-pane_id/launch_pending ids, never (b)'s
+    // duplicate-continuation ids — those stay exactly as incomplete as
+    // before, just never offered as cleanup candidates) for the across-tick
+    // confirmation in `DeadPaneGuard` (src/control-panel/dead-pane-guard.ts).
+    // This single successful `agent.list()` call is the one "fresh,
+    // successful Herdr snapshot" that observation counts against — a
+    // thrown/failed call never reaches this line at all, so a stale or
+    // failed snapshot can never masquerade as a confirmation.
+    const deadLifecyclePaneIds:string[]=[];
+    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;censusIncompleteReason??=`${id}: locally tracked lifecycle pane not corroborated by Herdr's live list (stale-entry candidate)`;deadLifecyclePaneIds.push(id);}
     if(complete!==this.lastRuleCensusComplete){if(this.lastRuleCensusComplete!==null)this.log?.(`  [census] inventory ${complete?'recovered: complete':'incomplete'}${complete?'':` — ${censusIncompleteReason??'reason not captured'}`}`);this.lastRuleCensusComplete=complete;}
-    return {ids:[...counts.keys()],complete};
+    return {ids:[...counts.keys()],complete,deadLifecyclePaneIds};
   }
 
   async runningIssues(): Promise<string[]> {

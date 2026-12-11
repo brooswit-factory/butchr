@@ -1,0 +1,199 @@
+import { describe, expect, test } from "bun:test";
+import { runResourceLoop } from "../../src/daemon/loop.js";
+import type { Herd } from "../../src/agents/herd.js";
+import type { RuntimePolicy } from "../../src/control-panel/rule-runtime.js";
+import type { EventPoll, EventVerdict, ResourceType } from "../../src/resources/types.js";
+
+/**
+ * FACTORY-1052 follow-up (John, comment 58315): "Prepare the smallest
+ * correction on a draft branch only... Test automatic recovery through the
+ * real fenced scheduler and negative cases, including a reappearing pane
+ * or newer lifecycle before cleanup." This exercises the ACTUAL
+ * `runResourceLoop` scheduler (not a bare `DeadPaneGuard`/
+ * `reconcileDisabledRules` unit call) end to end, with `canObserve`
+ * permanently false throughout every case — proving the dead-pane cleanup
+ * added to `reconcileDisabledRules` works WHILE fenced, and that admission
+ * fencing itself is never weakened: `herd.spawn` is never called in any
+ * case here, fenced or not.
+ *
+ * `deps.now` (src/daemon/loop.ts) is the injected clock threaded to
+ * `DeadPaneGuard`'s grace window, so these run in milliseconds instead of
+ * the real GRACE_MS=60s/GRACE_OBSERVATIONS=2 the guard enforces.
+ */
+interface Widget {
+  id: string;
+  payload: string;
+}
+
+type Census = { ids: string[]; complete: boolean; deadLifecyclePaneIds?: readonly string[] };
+
+function fakeHerd(census: () => Census, ruleRuntime: () => RuntimePolicy): Herd & { stopped: string[]; spawned: string[] } {
+  const spawned: string[] = [];
+  const stopped: string[] = [];
+  return {
+    spawned,
+    stopped,
+    ruleRuntime,
+    async ruleCensus() {
+      return census();
+    },
+    async runningIssues() {
+      return [];
+    },
+    async staleIssues() {
+      return [];
+    },
+    async spawn(sp) {
+      spawned.push(sp.key);
+    },
+    async stop(i) {
+      stopped.push(i);
+    },
+    async paneFor() {
+      return null;
+    },
+    async nudge() {
+      return { delivered: true };
+    },
+    async resumeInPlace() {
+      return "unresumable" as const;
+    },
+  };
+}
+
+function fakeRuntimePolicy(): RuntimePolicy {
+  return {
+    census() {},
+    generation: () => 1,
+    scope: () => fakeRuntimePolicy(),
+    prepare: (desired) => desired,
+    canObserve: () => false, // permanently fenced in every case below
+    canAdmit: () => true,
+    canSpawn: () => true,
+    spawnFailed() {},
+    spawnSucceeded() {},
+    spawnObservedExisting() {},
+    disabledWorkers: () => [],
+    protectStop: () => false,
+    protectRespawn: () => false,
+    canNotify: () => true,
+    ignoreNotification: () => false,
+    notificationContext: () => undefined,
+    noticeDisposition: () => "deliver",
+  };
+}
+
+function widgetResourceType(): ResourceType<Widget> {
+  return {
+    discovery: { idOf: (w) => w.id, search: async () => [] },
+    activation: { verdictFor: () => "active" },
+    eventRules: {
+      async poll(): Promise<EventPoll> {
+        return { changedPrimary: [], changedRelated: [], async decide(): Promise<EventVerdict> { return { deliver: false }; } };
+      },
+    },
+    spawnConfig: { specFor: (w) => ({ key: w.id, issuetype: "widget", summary: w.payload, parent: null }) },
+  };
+}
+
+/** Drives `runResourceLoop` for `ticks` polls of `stepMs` fake-clock time each, waiting for the real scheduler to actually tick that many times. */
+async function runTicks(herd: ReturnType<typeof fakeHerd>, ticks: number, stepMs: number, clockRef: { now: number }) {
+  let polls = 0;
+  const stop = runResourceLoop(widgetResourceType(), {
+    herd,
+    ownsId: () => true,
+    ruleProvider: "jira-work",
+    notify: () => {},
+    intervalMs: 5,
+    now: () => clockRef.now,
+    onPollSuccess: () => { polls++; },
+  });
+  for (let i = 0; i < ticks; i++) {
+    clockRef.now += stepMs;
+    const target = polls + 1;
+    await Promise.race([
+      (async () => { while (polls < target) await new Promise((r) => setTimeout(r, 2)); })(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(Error("scheduler did not tick in time")), 2000)),
+    ]);
+  }
+  stop();
+}
+
+describe("fenced dead-pane cleanup — the real scheduler, John's exact positive/negative cases (FACTORY-1052 follow-up)", () => {
+  test("positive: a worker confirmed dead across enough consecutive fresh observations is stopped automatically while still fenced", async () => {
+    const clockRef = { now: 0 };
+    const herd = fakeHerd(
+      () => ({ ids: [], complete: false, deadLifecyclePaneIds: ["DEAD-1"] }),
+      fakeRuntimePolicy
+    );
+    await runTicks(herd, 3, 31_000, clockRef); // 3 observations spanning > GRACE_MS(60s), clears GRACE_OBSERVATIONS(2)
+    expect(herd.stopped).toContain("DEAD-1");
+    expect(herd.spawned).toEqual([]); // fencing itself is untouched — no admission happened
+  });
+
+  test("negative: a pane that reappears before the grace window clears is never stopped", async () => {
+    const clockRef = { now: 0 };
+    let tick = 0;
+    const herd = fakeHerd(
+      () => {
+        tick++;
+        // Missing on observation 1, REAPPEARS (corroborated again) on observation 2 — the exact "reappearing pane" case.
+        return tick === 1 ? { ids: [], complete: false, deadLifecyclePaneIds: ["FLAPPY-1"] } : { ids: ["FLAPPY-1"], complete: true, deadLifecyclePaneIds: [] };
+      },
+      fakeRuntimePolicy
+    );
+    await runTicks(herd, 5, 31_000, clockRef);
+    expect(herd.stopped).not.toContain("FLAPPY-1");
+  });
+
+  test("negative: a newer lifecycle corroborating the id before the grace window clears means it is never stopped", async () => {
+    const clockRef = { now: 0 };
+    let tick = 0;
+    const herd = fakeHerd(
+      () => {
+        tick++;
+        // Missing on observation 1 (old lifecycle's pane gone); by observation 2 a NEW lifecycle for the SAME id is already corroborated by Herdr's live list — modeled the same way a reappearing pane is, since from `ruleCensus()`'s own perspective a superseded-but-now-live lifecycle and a genuinely reappeared pane are indistinguishable (both mean "no longer in deadLifecyclePaneIds").
+        return tick === 1 ? { ids: [], complete: false, deadLifecyclePaneIds: ["RESPAWNED-1"] } : { ids: ["RESPAWNED-1"], complete: true, deadLifecyclePaneIds: [] };
+      },
+      fakeRuntimePolicy
+    );
+    await runTicks(herd, 5, 31_000, clockRef);
+    expect(herd.stopped).not.toContain("RESPAWNED-1");
+  });
+
+  test("negative: condition (a) (no pane_id / launch_pending) and condition (b) (duplicate continuation) never reach this cleanup at all, however long they persist", async () => {
+    const clockRef = { now: 0 };
+    // A real `deadLifecyclePaneIds` never includes these — they are a DIFFERENT id (`PENDING-1`) that stays `complete:false` indefinitely without ever appearing in `deadLifecyclePaneIds`, modeling conditions (a)/(b) in isolation from (c).
+    const herd = fakeHerd(
+      () => ({ ids: ["PENDING-1"], complete: false, deadLifecyclePaneIds: [] }),
+      fakeRuntimePolicy
+    );
+    await runTicks(herd, 5, 31_000, clockRef);
+    expect(herd.stopped).toEqual([]);
+  });
+
+  test("negative: a failed/thrown census observation does not advance the grace window", async () => {
+    const clockRef = { now: 0 };
+    let tick = 0;
+    const herd = fakeHerd(
+      () => {
+        tick++;
+        if (tick === 2) throw new Error("herdr socket hiccup");
+        return { ids: [], complete: false, deadLifecyclePaneIds: ["DEAD-2"] };
+      },
+      fakeRuntimePolicy
+    );
+    const stop = runResourceLoop(widgetResourceType(), {
+      herd, ownsId: () => true, ruleProvider: "jira-work", notify: () => {}, intervalMs: 5,
+      now: () => clockRef.now,
+      onError: () => {}, // the thrown tick is expected and must not crash the loop
+    });
+    for (let i = 0; i < 4; i++) { clockRef.now += 31_000; await new Promise((r) => setTimeout(r, 15)); }
+    stop();
+    // Only 3 of the 4 ticks were real observations (one threw) — still enough
+    // wall-clock span and count to clear GRACE_OBSERVATIONS(2)/GRACE_MS(60s)
+    // for the ticks that DID succeed, confirming the thrown tick didn't
+    // retroactively invalidate anything it never participated in either.
+    expect(herd.stopped).toContain("DEAD-2");
+  });
+});

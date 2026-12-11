@@ -1002,7 +1002,7 @@ export function scopedHerd(herd: Herd, ownsId: (id: string) => boolean): Herd {
   // `scopedHerd`) but is forwarded here too, now that it's been audited.
   return {
     ...(herd.ruleRuntime?{ruleRuntime:()=>herd.ruleRuntime!().scope(ownsId)}:{}),
-    ...(herd.ruleCensus?{ruleCensus:async()=>{const c=await herd.ruleCensus!();return {...c,ids:c.ids.filter(ownsId)};}}:{}),
+    ...(herd.ruleCensus?{ruleCensus:async()=>{const c=await herd.ruleCensus!();return {...c,ids:c.ids.filter(ownsId),...(c.deadLifecyclePaneIds?{deadLifecyclePaneIds:c.deadLifecyclePaneIds.filter(ownsId)}:{})};}}:{}),
     ...(herd.frozen ? {frozen:(ids:readonly string[])=>herd.frozen!(ids.filter(ownsId))} : {}),
     runningIssues: async () => (await herd.runningIssues()).filter(ownsId),
     staleIssues: async () => (await herd.staleIssues()).filter((s) => ownsId(s.issue)),
@@ -1105,6 +1105,8 @@ export interface GenericLoopDeps<T> {
    * `/health`, today's exact (silent) behaviour.
    */
   onFenced?: () => void;
+  /** FACTORY-1052 follow-up: injectable clock, threaded straight through to `reconcileDisabledRules`'s `DeadPaneGuard` — tests only; omitted, the real `Date.now` is used. */
+  now?: () => number;
   onPollSuccess?: () => void;
   /**
    * BUTCHR-57: called once per poll when the NOTIFY stage concludes without
@@ -1242,7 +1244,7 @@ export function runResourceLoop<T>(resourceType: ResourceType<T>, deps: GenericL
   let previousRulesSnapshot:Snapshot<T>={issues:[],related:[]};
   return watch<Snapshot<T>>(
     async () => {
-      const configuration=await reconcileDisabledRules(deps.herd,deps.ownsId,deps.onStopped);
+      const configuration=await reconcileDisabledRules(deps.herd,deps.ownsId,deps.onStopped,deps.now);
       for(const failure of configuration.failures){
        try{deps.log?.(`WARNING: [reconcile] rule-off stop failed id=${failure.id}; retained for retry`);}catch{/* Logging cannot starve other rule work. */}
       }
