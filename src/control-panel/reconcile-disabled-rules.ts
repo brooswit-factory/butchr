@@ -16,13 +16,17 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
  const policy=herd.ruleRuntime?.();
  if(!policy)return {failures:[],running:[]};
  if(!herd.ruleCensus){policy.census({ids:[],complete:false});return {failures:[],running:[]};}
+ const deadPaneGuard=deadPaneGuards.get(herd)??new DeadPaneGuard();deadPaneGuards.set(herd,deadPaneGuard);
  let running:readonly string[]=[];
  let deadLifecyclePaneIds:readonly string[]=[];
  try{const census=await herd.ruleCensus();running=census.ids;deadLifecyclePaneIds=census.deadLifecyclePaneIds??[];policy.census(census);}
- // A thrown/failed snapshot never reaches the dead-pane guard below at
- // all — it is not "confirmation of absence," it is simply not an
- // observation. The guard's own cross-tick tracking is untouched by it.
- catch(error){policy.census({ids:[],complete:false});throw error;}
+ // Review finding (task-review-opus): a thrown/failed snapshot is not a
+ // confirmation of absence, but it is NOT a no-op for the guard either —
+ // it is an UNKNOWN that must invalidate any in-progress count, or a
+ // later success could silently become "the second confirmation" across
+ // an unobserved gap. `reset()` clears every tracked candidate so the
+ // next successful observation, for anyone, starts a fresh first count.
+ catch(error){policy.census({ids:[],complete:false});deadPaneGuard.reset();throw error;}
  const lease=policy.generation(),failures:ReconcileFailure[]=[];
  const pending=stopping.get(herd)??new Map<string,Promise<void>>();stopping.set(herd,pending);
  for(const id of policy.disabledWorkers(lease).filter(owns)){
@@ -39,7 +43,6 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
   try{await work;}catch(error){failures.push({id,stage:'stop',error});}
   finally{if(pending.get(id)===work)pending.delete(id);}
  }
- const deadPaneGuard=deadPaneGuards.get(herd)??new DeadPaneGuard();deadPaneGuards.set(herd,deadPaneGuard);
  // `id` reaching this loop means THIS SAME fresh census still lists it as
  // dead (the guard's `observe` only returns ids present in the candidate
  // set it was just handed) — a pane that reappeared, or a newer lifecycle

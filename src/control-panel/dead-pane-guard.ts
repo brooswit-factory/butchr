@@ -51,6 +51,22 @@ export class DeadPaneGuard {
    * appearing in `candidateIds` on a subsequent fresh observation, and
    * this guard forgets it ever saw the id missing.
    */
+  /**
+   * Review finding (task-review-opus, FACTORY-1052/PR #840): a failed/
+   * thrown `ruleCensus()` call is not itself an observation — it is an
+   * UNKNOWN, not a confirmation of absence and not a confirmation of
+   * presence either. Without this, a candidate's in-progress count could
+   * silently survive a failed snapshot and resume counting on the next
+   * success, turning "two CONSECUTIVE successful observations" into "two
+   * successful observations with an unknown gap in between" — not the
+   * same claim. The caller (`reconcile-disabled-rules.ts`) calls this in
+   * its own `catch`, before rethrowing, so every tracked candidate must
+   * clear the failure and restart from a fresh first observation.
+   */
+  reset(): void {
+    this.entries.clear();
+  }
+
   observe(candidateIds: readonly string[], now: number): string[] {
     const candidates = new Set(candidateIds);
     for (const id of [...this.entries.keys()]) if (!candidates.has(id)) this.entries.delete(id);

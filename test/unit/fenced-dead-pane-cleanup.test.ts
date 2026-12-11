@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { runResourceLoop } from "../../src/daemon/loop.js";
+import { reconcileDisabledRules } from "../../src/control-panel/reconcile-disabled-rules.js";
 import type { Herd } from "../../src/agents/herd.js";
 import type { RuntimePolicy } from "../../src/control-panel/rule-runtime.js";
 import type { EventPoll, EventVerdict, ResourceType } from "../../src/resources/types.js";
@@ -172,28 +173,37 @@ describe("fenced dead-pane cleanup — the real scheduler, John's exact positive
     expect(herd.stopped).toEqual([]);
   });
 
-  test("negative: a failed/thrown census observation does not advance the grace window", async () => {
-    const clockRef = { now: 0 };
+  test("negative: a failed census RESETS the grace window — a failure never lets an old count resume after a later success (review finding, task-review-opus)", async () => {
+    // Deterministic, direct calls to `reconcileDisabledRules` itself —
+    // exactly the scenario the reviewer specified in their own words:
+    // "observation 1 is missing, the next census throws, then another
+    // missing observation after >=60s does not stop until two new
+    // consecutive successful observations occur." Driving this through
+    // the full timer-based `runResourceLoop` scheduler would race its own
+    // polling cadence against the clock steps below; calling the function
+    // under test directly removes that nondeterminism while still
+    // exercising the real fix (DeadPaneGuard.reset() wired into this same
+    // function's own catch block, unchanged from production).
     let tick = 0;
     const herd = fakeHerd(
       () => {
         tick++;
-        if (tick === 2) throw new Error("herdr socket hiccup");
+        if (tick === 2) throw new Error("herdr socket hiccup"); // the UNKNOWN gap: not absence, not presence
         return { ids: [], complete: false, deadLifecyclePaneIds: ["DEAD-2"] };
       },
       fakeRuntimePolicy
     );
-    const stop = runResourceLoop(widgetResourceType(), {
-      herd, ownsId: () => true, ruleProvider: "jira-work", notify: () => {}, intervalMs: 5,
-      now: () => clockRef.now,
-      onError: () => {}, // the thrown tick is expected and must not crash the loop
-    });
-    for (let i = 0; i < 4; i++) { clockRef.now += 31_000; await new Promise((r) => setTimeout(r, 15)); }
-    stop();
-    // Only 3 of the 4 ticks were real observations (one threw) — still enough
-    // wall-clock span and count to clear GRACE_OBSERVATIONS(2)/GRACE_MS(60s)
-    // for the ticks that DID succeed, confirming the thrown tick didn't
-    // retroactively invalidate anything it never participated in either.
-    expect(herd.stopped).toContain("DEAD-2");
+    let now = 0;
+    const tickNow = () => now;
+
+    await reconcileDisabledRules(herd, () => true, undefined, tickNow); // observation 1: missing — count=1
+    now += 61_000;
+    await expect(reconcileDisabledRules(herd, () => true, undefined, tickNow)).rejects.toThrow(); // observation 2: THROWS — must reset
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, undefined, tickNow); // observation 3: missing again — only the FIRST observation since the reset
+    expect(herd.stopped).not.toContain("DEAD-2"); // must NOT stop from "two observations" that straddle the failure
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, undefined, tickNow); // observation 4: missing again, >=60s after observation 3 — two new consecutive successful observations now exist
+    expect(herd.stopped).toContain("DEAD-2"); // only now
   });
 });
