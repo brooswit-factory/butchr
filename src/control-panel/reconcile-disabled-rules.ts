@@ -66,6 +66,23 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
    work=(async()=>{
     if(policy.protectStop(id,lease))return;
     await herd.stop(id,lease);
+    // Review finding (Wroos Bit, PR #840, 58359/58356): drovr's real
+    // `stop()` (58319/58355) resolves successfully whether or not it
+    // actually found a matching pane to close — a bare "didn't throw" is
+    // not evidence a pane was closed, and `onStopped` is wired in
+    // production to an UNCONDITIONAL label purge (`purgeStoppedAgentLabels`,
+    // 58357) whose own premise is "a successful stop is authoritative
+    // evidence this daemon owned the pane". That premise fails exactly
+    // when a replacement appeared in the stop-attempt's own race window.
+    // One more fresh census, immediately after the stop attempt and
+    // before reporting it, closes that window down to the time between
+    // this call and the one `herd.stop()` just made — if the id is live
+    // again (the replacement, or anything else), this never reports a
+    // stop that didn't happen.
+    if(herd.ruleCensus){
+     const recheck=await herd.ruleCensus();
+     if(recheck.ids.includes(id))return;
+    }
     await onStopped?.(id);
    })();
    pending.set(id,work);

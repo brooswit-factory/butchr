@@ -159,18 +159,17 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now); // observation 2 (relative call 2: still gone) clears the grace window AND triggers the stop attempt (relative call 3), which races the replacement
 
     expect(stopAttemptReached).toBe(true); // explicit proof the stop attempt's own resolveCurrent() was actually reached — not short-circuited before it, and not inferred from a reusable absolute counter
-    // Measured, not assumed: `onStopped` DOES fire for `key` here — drovr's
-    // real `stop()` (read in 58319) never throws on a resolveCurrent()
-    // miss, it just skips `pane.close` and unconditionally clears
-    // `.active`, so `herd.stop()` resolves successfully either way and
-    // `reconcileDisabledRules` calls `onStopped` after any successful
-    // `herd.stop()` — regardless of whether a live pane was actually
-    // closed. `onStopped` therefore means "the stop SEQUENCE completed",
-    // never "a live pane was closed" — asserting its absence here (an
-    // earlier version of this test did) tests a property that was never
-    // true and is not what makes this safe. The real safety property —
-    // "no destructive RPC" — is `pane.close` never firing, checked below.
-    expect(onStopped).toContain(key);
+    // Fix (Wroos Bit 58356/58359): drovr's real `stop()` (58319/58355)
+    // resolves successfully whether or not it found a matching pane to
+    // close, so `reconcileDisabledRules` now does ONE more fresh census
+    // immediately after the stop attempt, before reporting it — if the id
+    // is live again (this replacement, or anything else), `onStopped`
+    // never fires. `onStopped` is wired in production to an unconditional
+    // label purge (`purgeStoppedAgentLabels`, 58357) whose own premise is
+    // "a successful stop is authoritative evidence this daemon owned the
+    // pane" — that premise must actually hold before this fires, not just
+    // "herd.stop() didn't throw".
+    expect(onStopped).not.toContain(key);
     expect(f.closed).not.toContain("replacement:p1");
     expect(f.closed).toEqual([]);
     // Replacement tracking: once the live list keeps reporting the
