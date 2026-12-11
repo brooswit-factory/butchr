@@ -2205,12 +2205,33 @@ export class HerdrHerd implements Herd {
    * `excludePaneId` (a stale sighting of the very pane just closed), is
    * left exactly as `stop()` left it: `.active` undefined, self-healing
    * later the same way any other caller's `resolveCurrent()` would.
+   *
+   * Showstopper review finding (John, 58378, exact head 09baa400): the
+   * peek above and `resolveCurrent()` are each their OWN independent
+   * `agent.list()` call — the world can flip between them (peek sees a
+   * genuine replacement B → proceed → `resolveCurrent()`'s own read
+   * instead sees `excludePaneId` again), and since `resolveCurrent()`'s
+   * cwd-fallback branch (reached because `.active` is undefined going in)
+   * has no identity-pinning of its own, it would adopt whatever IT sees,
+   * regardless of what the peek saw. The guard must therefore bind to the
+   * identity `resolveCurrent()` ACTUALLY selects — the mutation itself —
+   * not to an earlier, separate read: its return value is inspected after
+   * the call, and if it resolved to `excludePaneId` after all, that is
+   * corrected immediately via the same lifecycle's own `stop()` (no new
+   * rule lease — this merely completes the stop the caller was already
+   * authorized to make, which the race undid, rather than making a new
+   * policy decision). `lifecycle.stop()`'s own unconditional `.active =
+   * undefined` guarantees the net result: `excludePaneId` can never be
+   * left as this lifecycle's tracked current pane when this method
+   * returns.
    */
   async retainCurrent(issue: string, excludePaneId?: string): Promise<void> {
     const { agents } = await this.herdr.agent.list();
     const found = agents.find((a) => agentIdOfWorkspacePath(a.cwd ?? null) === issue);
     if (!found?.pane_id || found.pane_id === excludePaneId) return;
-    await this.lifecycle(issue).resolveCurrent();
+    const lifecycle = this.lifecycle(issue);
+    const resolved = await lifecycle.resolveCurrent();
+    if (excludePaneId !== undefined && resolved?.pane_id === excludePaneId) await lifecycle.stop();
   }
 
   /**

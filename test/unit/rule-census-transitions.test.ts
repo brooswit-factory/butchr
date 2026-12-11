@@ -314,6 +314,52 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(await herd.paneFor(key)).toBe("replacement:p2");
   });
 
+  test("showstopper (John 58378, exact head 09baa400): the peek and the mutating resolveCurrent() are independent reads — when they disagree, the EXCLUDED pane is never left as current", async () => {
+    // The peek (one independent `agent.list()` call) sees a genuine
+    // replacement B and decides it's safe to proceed — but
+    // `resolveCurrent()`'s own, separately-timed `agent.list()` call
+    // instead sees the EXCLUDED original pane A again. Since
+    // `resolveCurrent()`'s cwd-fallback branch has no identity-pinning of
+    // its own, it would otherwise adopt A — exactly what `excludePaneId`
+    // exists to prevent. The guard must bind to what `resolveCurrent()`
+    // ACTUALLY selected, not to the earlier peek's now-stale reading.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-PEEK-RESOLVE-DISAGREE-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const originalPane = f.agents[0]!.pane_id!;
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1-4: gone (both census ticks + precheck + stop()'s own
+    // resolveCurrent() — a clean death, no reappearance at stop() time).
+    // Relative 5 (the postcheck) and 6 (retainCurrent's own peek): a
+    // genuine replacement `replacement:p1` is visible. Relative 7
+    // (resolveCurrent()'s OWN independent list() call, inside the
+    // mutating call retainCurrent makes): the ORIGINAL excluded pane is
+    // visible again instead. Relative 8+ (the corrective `lifecycle
+    // .stop()`'s own resolveCurrent()): gone again — the flapping settles.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 4) return [];
+      if (relative === 5 || relative === 6) return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+      if (relative === 7) return [{ pane_id: originalPane, cwd: spawnedCwd, agent: "claude" }];
+      return [];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(onStopped).not.toContain(key);
+    expect(herd.trackedPaneId(key)).not.toBe(originalPane); // the showstopper itself: A must never be left as current
+    expect(herd.trackedPaneId(key)).toBeUndefined(); // the corrective stop() cleared it once resolveCurrent() actually selected the excluded pane
+  });
+
   test("review finding (John 58360, uncertain observations stay side-effect-free): a postcheck that comes back complete:false — even with the id itself absent — never reports a stop", async () => {
     // A DIFFERENT, unrelated worker (PENDING-ELSEWHERE-1) stays
     // launch_pending throughout — keeping the postcheck's own `complete`
