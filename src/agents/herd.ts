@@ -93,7 +93,50 @@ export interface StaleAgent {
 /** What the reconcile loop needs from herdr. Abstracted so it fakes cleanly in tests. */
 export interface Herd {
   ruleRuntime?:()=>RuntimePolicy;
-  ruleCensus?():Promise<{ids:string[];complete:boolean}>;
+  /**
+   * FACTORY-1052 follow-up: `deadLifecyclePaneIds` names ids whose own
+   * locally-tracked lifecycle (`HerdrHerd`'s private `lifecycles` map)
+   * claims a live pane that THIS SAME fresh, successful snapshot's agent
+   * list does not corroborate — i.e. condition (c) from the ticket's own
+   * analysis, in isolation from (a) (no pane_id yet / launch_pending) and
+   * (b) (a duplicate-id continuation pair) which never appear here. Always
+   * a subset of the ids `complete=false` can be attributed to. Optional;
+   * a `Herd` without it (every fixture before this ticket) simply never
+   * offers any dead-pane cleanup candidates.
+   */
+  ruleCensus?():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds?:readonly string[]}>;
+  /**
+   * FACTORY-1052 follow-up: re-adopts whatever a fresh `agent.list()` shows
+   * at this id's cwd into its lifecycle's own tracked identity. Exists
+   * solely for the dead-pane cleanup path in `reconcile-disabled-rules.ts`
+   * to call AFTER its postcheck has already proven something new answers
+   * to this id — see `HerdrHerd.retainCurrent`'s own doc comment for why
+   * it must never be called unconditionally right after every `stop()`.
+   * `excludePaneId`, when given, is the pane id the lifecycle held
+   * immediately before the stop attempt — identity that must NEVER be
+   * re-adopted even if it's still (or again) visible, since that would be
+   * a stale/lagging sighting of the very pane the stop just targeted, not
+   * a genuine replacement (Wroos Bit + task-review-opus, exact head
+   * 81925b01). Optional; a `Herd` without it (every fixture before this
+   * ticket) simply never retains cross-tick lifecycle identity for a
+   * raced replacement — cleanup's close/report safety is unaffected
+   * either way.
+   */
+  retainCurrent?(id: string, excludePaneId?: string): Promise<void>;
+  /**
+   * FACTORY-1052 follow-up: the lifecycle's own CACHED pane identity for
+   * `id` (`ManagedHerdrLifecycle.current?.paneId`), synchronous and
+   * read-only — never an `agent.list()` RPC, never `resolveCurrent()`.
+   * Exists so `reconcile-disabled-rules.ts` can capture, immediately
+   * before attempting `herd.stop()`, exactly which pane that stop is
+   * about to target — `paneFor()` cannot serve this purpose, because once
+   * a fresh snapshot stops corroborating the cached identity (precisely
+   * the condition that makes an id a dead-pane candidate in the first
+   * place), `paneFor()`'s own live-list filtering returns nothing for it.
+   * Optional; a `Herd` without it simply never excludes a pane from
+   * `retainCurrent`'s re-adoption.
+   */
+  trackedPaneId?(id: string): string | undefined;
   frozen?(ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Issues that currently have a butchr-managed agent running. */
   runningIssues(): Promise<string[]>;
@@ -734,6 +777,8 @@ export class HerdrHerd implements Herd {
     return frozen;
   }
   private readonly lifecycles = new Map<string, ManagedHerdrLifecycle>();
+  /** FACTORY-1052 follow-up: last `ruleCensus().complete` value, so its own transition-only diagnostic logs an edge, never every tick. `null` until the first call. */
+  private lastRuleCensusComplete:boolean|null=null;
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly refused = new Map<string, { pane: string; provider: ManagedAgentProvider; refusal: SessionLimitRefusal }>();
   /** FACTORY-525: set by `resumeInPlaceExclusive` at each `"failed"` return point; see `lastResumeFailureDetail`'s own doc comment (`Herd` interface, above). */
@@ -1059,17 +1104,43 @@ export class HerdrHerd implements Herd {
     return map;
   }
 
-  async ruleCensus():Promise<{ids:string[];complete:boolean}>{
+  async ruleCensus():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds:readonly string[]}>{
     const {agents}=await this.herdr.agent.list();const counts=new Map<string,number>();let complete=true;
-    for(const agent of agents){const id=agentIdOfWorkspacePath(agent.cwd??null);if(!id){if(agent.name?.startsWith(AGENT_PREFIX))complete=false;continue;}counts.set(id,(counts.get(id)??0)+1);if(!agent.pane_id||agent.launch_pending)complete=false;}
+    // FACTORY-1052 follow-up: bounded, transition-only diagnostic for WHY a
+    // census came back incomplete — `inventoryComplete` (fed straight from
+    // this return value, src/control-panel/rule-runtime.ts's `captureCensus`)
+    // is a single GLOBAL flag gating `canObserve` for every provider/rule at
+    // once, so a single incomplete census here fences discovery/admission
+    // fleet-wide. Before this, there was no way to tell WHICH of the three
+    // conditions below fired, or for which worker, without reading raw
+    // Herdr state by hand during a live incident. `censusIncompleteReason`
+    // records only the FIRST condition/id that flips `complete` false in
+    // THIS call (never every offending id — stays bounded) and is logged
+    // ONLY on a true→false or false→true edge, mirroring the existing
+    // transition-only pattern in `createLoopHealth`'s STALE/recovered log
+    // lines — never per-tick, never a full agent/inventory dump, never a
+    // token or other secret (just a provider-qualified issue key).
+    let censusIncompleteReason:string|undefined;
+    for(const agent of agents){const id=agentIdOfWorkspacePath(agent.cwd??null);if(!id){if(agent.name?.startsWith(AGENT_PREFIX)){complete=false;censusIncompleteReason??=`unmapped butchr-prefixed agent pane (no issue id resolved from cwd)`;}continue;}counts.set(id,(counts.get(id)??0)+1);if(!agent.pane_id||agent.launch_pending){complete=false;censusIncompleteReason??=`${id}: ${!agent.pane_id?'no pane_id yet':'launch_pending'}`;}}
     for(const [id,count] of counts)if(count>1){
       const continuation=this.rollout?.workerKey===id?this.rollout.continuationSpec():undefined;
       const pair=agents.filter(a=>agentIdOfWorkspacePath(a.cwd??null)===id);
       const source=continuation&&pair.find(a=>a.pane_id===continuation.source.paneId),target=continuation&&pair.find(a=>a.pane_id===continuation.target.paneId);
-      if(!continuation||count!==2||pair.length!==2||!source||!target||source.cwd!==continuation.source.cwd||source.agent!==continuation.source.provider||nativeSessionHash(source.agent_session)!==continuation.source.sessionHash||target.cwd!==continuation.target.cwd||target.agent!=='claude'||target.workspace_id!==continuation.target.workspaceId||target.terminal_id!==continuation.target.terminalId||nativeSessionHash(target.agent_session)!==continuation.target.sessionHash)complete=false;
+      if(!continuation||count!==2||pair.length!==2||!source||!target||source.cwd!==continuation.source.cwd||source.agent!==continuation.source.provider||nativeSessionHash(source.agent_session)!==continuation.source.sessionHash||target.cwd!==continuation.target.cwd||target.agent!=='claude'||target.workspace_id!==continuation.target.workspaceId||target.terminal_id!==continuation.target.terminalId||nativeSessionHash(target.agent_session)!==continuation.target.sessionHash){complete=false;censusIncompleteReason??=`${id}: duplicate pane pair does not match an in-flight continuation`;}
     }
-    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;}
-    return {ids:[...counts.keys()],complete};
+    // FACTORY-1052 follow-up: `deadLifecyclePaneIds` isolates condition (c)
+    // ALONE (never (a)'s no-pane_id/launch_pending ids, never (b)'s
+    // duplicate-continuation ids — those stay exactly as incomplete as
+    // before, just never offered as cleanup candidates) for the across-tick
+    // confirmation in `DeadPaneGuard` (src/control-panel/dead-pane-guard.ts).
+    // This single successful `agent.list()` call is the one "fresh,
+    // successful Herdr snapshot" that observation counts against — a
+    // thrown/failed call never reaches this line at all, so a stale or
+    // failed snapshot can never masquerade as a confirmation.
+    const deadLifecyclePaneIds:string[]=[];
+    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;censusIncompleteReason??=`${id}: locally tracked lifecycle pane not corroborated by Herdr's live list (stale-entry candidate)`;deadLifecyclePaneIds.push(id);}
+    if(complete!==this.lastRuleCensusComplete){if(this.lastRuleCensusComplete!==null)this.log?.(`  [census] inventory ${complete?'recovered: complete':'incomplete'}${complete?'':` — ${censusIncompleteReason??'reason not captured'}`}`);this.lastRuleCensusComplete=complete;}
+    return {ids:[...counts.keys()],complete,deadLifecyclePaneIds};
   }
 
   async runningIssues(): Promise<string[]> {
@@ -2085,6 +2156,115 @@ export class HerdrHerd implements Herd {
       this.freezeWatches.get(issue)?.close();this.freezeWatches.delete(issue);
       this.refused.delete(issue);
     }));
+  }
+
+  /**
+   * Review finding (Wroos Bit, PR #840, exact head d6be9804): drovr's own
+   * `stop()` unconditionally clears the lifecycle's `.active` even when
+   * `resolveCurrent()`'s identity match misses and nothing gets closed —
+   * the exact shape of a replacement that raced the stop call onto the
+   * same cwd. Left alone, the lifecycle "forgets" that replacement until
+   * some UNRELATED later call (`prompt`/`start`/`awaitLaunchSettled`)
+   * happens to call `resolveCurrent()` again — `ruleCensus()`'s own
+   * `lifecycle.current` read never triggers that refresh itself.
+   *
+   * This is deliberately NOT folded into `stop()` above and run
+   * unconditionally for every caller: `resolveCurrent()`'s own cwd-fallback
+   * re-adopts whatever `agent.list()` still reports at this cwd, which is
+   * indistinguishable from the very pane `stop()` just asked herdr to
+   * close if that close hasn't yet propagated through `agent.list()` —
+   * calling it blindly right after every `stop()` would silently UNDO the
+   * stop by re-adopting the same, now-closing pane as "current" again
+   * (caught by `herd.test.ts`'s FACTORY-720 crash-loop-respawn regression,
+   * which depends on a stale identity NOT surviving `stop()`).
+   *
+   * Only the dead-pane cleanup path in `reconcile-disabled-rules.ts` calls
+   * this, after its own postcheck census has already shown something now
+   * answers to this id's cwd.
+   *
+   * Showstopper review finding (Wroos Bit + task-review-opus, PR #840,
+   * exact head 81925b01): the PRECEDING paragraph's claim — that the
+   * precheck's earlier absence proves a later postcheck sighting can't be
+   * the same pane `stop()` just targeted — is false. `ManagedHerdrLifecycle
+   * .stop()`'s own `resolveCurrent()` is itself a fresh, independent
+   * `agent.list()` call; the real sequence can be: precheck sees nothing
+   * (`[]`) → stop()'s OWN resolveCurrent() sees the original pane P after
+   * all (herdr list reads are not perfectly monotonic) → `pane.close(P)`
+   * is issued and `.active` cleared → the postcheck runs before P's close
+   * has propagated out of `agent.list()` and still sees P → naively
+   * calling `resolveCurrent()` here would re-adopt P itself, undoing the
+   * cleanup this whole mechanism exists to perform.
+   *
+   * `excludePaneId` closes this: callers pass the pane id the lifecycle
+   * held IMMEDIATELY BEFORE `herd.stop()` was attempted (i.e. the pane
+   * `stop()` targeted). This method does its OWN read-only `agent.list()`
+   * peek first — never through `resolveCurrent()`, so it cannot itself
+   * mutate `.active` — and only proceeds to the real, mutating
+   * `resolveCurrent()` call when the live pane at this cwd is a pane_id
+   * DIFFERENT from `excludePaneId`. A live pane that's absent, or that IS
+   * `excludePaneId` (a stale sighting of the very pane just closed), is
+   * left exactly as `stop()` left it: `.active` undefined, self-healing
+   * later the same way any other caller's `resolveCurrent()` would.
+   *
+   * Showstopper review finding (John, 58378, exact head 09baa400): the
+   * peek above and `resolveCurrent()` are each their OWN independent
+   * `agent.list()` call — the world can flip between them (peek sees a
+   * genuine replacement B → proceed → `resolveCurrent()`'s own read
+   * instead sees `excludePaneId` again), and since `resolveCurrent()`'s
+   * cwd-fallback branch (reached because `.active` is undefined going in)
+   * has no identity-pinning of its own, it would adopt whatever IT sees,
+   * regardless of what the peek saw. The guard must therefore bind to the
+   * identity `resolveCurrent()` ACTUALLY selects — the mutation itself —
+   * not to an earlier, separate read: its return value is inspected after
+   * the call, and if it resolved to `excludePaneId` after all, that is
+   * corrected immediately via the same lifecycle's own `stop()` (no new
+   * rule lease — this merely completes the stop the caller was already
+   * authorized to make, which the race undid, rather than making a new
+   * policy decision). `lifecycle.stop()`'s own unconditional `.active =
+   * undefined` guarantees the net result: `excludePaneId` can never be
+   * left as this lifecycle's tracked current pane when this method
+   * returns.
+   *
+   * Follow-up question (John, 58383): could this corrective `stop()`
+   * close, or otherwise disturb, a genuine replacement B that's ALSO
+   * visible by then? No — at the moment this corrective `stop()` runs,
+   * `.active` is already `excludePaneId` (that's exactly why it's
+   * triggered), so the `resolveCurrent()` INSIDE `stop()` takes the
+   * identity-PINNED branch (`agents.find(a => a.pane_id ===
+   * this.active.paneId && ...)`), not the cwd-fallback one — it looks for
+   * `excludePaneId` specifically and ignores every other entry at that
+   * cwd. B is therefore never matched, never closed, and never touched.
+   * What IS true: B's identity is not adopted by this same call either —
+   * after the corrective `stop()`, `.active` is `undefined`, and this
+   * method returns without a further re-resolve. Re-resolving immediately
+   * would itself take the cwd-fallback branch, which (if BOTH A and B are
+   * still simultaneously listed at that exact instant) finds TWO matches
+   * and throws `HandoffBlocked` on the ambiguity — a real failure mode
+   * belonging to `ManagedHerdrLifecycle` itself, not one this method
+   * should paper over by guessing which of two co-resident panes is
+   * "right". B's identity is therefore deferred, not lost: it self-heals
+   * exactly like any other untracked-but-live pane does, the next time
+   * ANY caller's `resolveCurrent()` runs against a cwd that by then holds
+   * only B.
+   */
+  async retainCurrent(issue: string, excludePaneId?: string): Promise<void> {
+    const { agents } = await this.herdr.agent.list();
+    const found = agents.find((a) => agentIdOfWorkspacePath(a.cwd ?? null) === issue);
+    if (!found?.pane_id || found.pane_id === excludePaneId) return;
+    const lifecycle = this.lifecycle(issue);
+    const resolved = await lifecycle.resolveCurrent();
+    if (excludePaneId !== undefined && resolved?.pane_id === excludePaneId) await lifecycle.stop();
+  }
+
+  /**
+   * FACTORY-1052 follow-up: synchronous, read-only — the lifecycle's own
+   * CACHED pane identity, exactly what `resolveCurrent()` matches against
+   * and what `stop()` is about to target/clear. See the `Herd` interface's
+   * own doc comment for why `paneFor()` (a live-list-filtered projection)
+   * cannot serve this same purpose.
+   */
+  trackedPaneId(issue: string): string | undefined {
+    return this.lifecycles.get(issue)?.current?.paneId;
   }
 
   async paneFor(issue: string): Promise<string | null> {
