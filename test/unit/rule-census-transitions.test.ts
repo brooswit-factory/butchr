@@ -203,6 +203,117 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(await herd.paneFor(key)).toBe("replacement:p1");
   });
 
+  test("showstopper (Wroos Bit + task-review-opus, exact head 81925b01): the original pane reappearing during stop-time resolution and lagging through the postcheck is never re-adopted by retainCurrent", async () => {
+    // The precheck's earlier absence does NOT prove a later postcheck
+    // sighting can't be the SAME pane `herd.stop()` just targeted:
+    // `ManagedHerdrLifecycle.stop()`'s own `resolveCurrent()` is itself a
+    // fresh, independent `agent.list()` call, so the real original pane
+    // can reappear there (herdr list reads are not perfectly monotonic),
+    // get closed by drovr's own identity match, and then still be visible
+    // in the postcheck while that close propagates. A naive `retainCurrent`
+    // would re-adopt that same, now-closing pane — exactly undoing the
+    // cleanup. `excludePaneId` (captured via `trackedPaneId` BEFORE
+    // `herd.stop()` ran) is what prevents that.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-SAME-PANE-REAPPEARS-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const originalPane = f.agents[0]!.pane_id!;
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1-2: the two tick census reads — pane gone (fail-closed
+    // grace window). Relative 3: the precheck — still gone. Relative 4+
+    // (herd.stop()'s own resolveCurrent(), the postcheck, and
+    // retainCurrent's own peek): the ORIGINAL pane reappears and stays
+    // visible throughout — simulating `pane.close()`'s effect lagging
+    // behind in `agent.list()`.
+    f.setListOverride((call) => (call - baseline <= 3 ? [] : [{ pane_id: originalPane, cwd: spawnedCwd, agent: "claude" }]));
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(f.closed).toEqual([originalPane]); // drovr's own identity match against the still-cached `.active` DID close it — the real stop happened
+    expect(onStopped).not.toContain(key); // the postcheck still sees it (propagation lag) — correctly suppressed, conservative
+    expect(herd.trackedPaneId(key)).toBeUndefined(); // the showstopper: retainCurrent must NOT re-adopt the very pane that was just closed
+  });
+
+  test("review finding (Wroos Bit + task-review-opus, exact head 81925b01): a replacement that vanishes before retainCurrent's own peek is never adopted on stale postcheck data", async () => {
+    // The postcheck sees a genuine replacement (`replacement:p1`) — proving
+    // the id is present and suppressing `onStopped` — but by the time
+    // `retainCurrent`'s OWN independent peek runs, that replacement is
+    // already gone too (e.g. it was itself stopped by something else in
+    // the interim). `retainCurrent` must reflect what's ACTUALLY true at
+    // the moment it checks, not the postcheck's by-then-stale reading.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-REPLACEMENT-VANISHES-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1-3: gone (both census ticks + precheck). Relative 4
+    // (herd.stop()'s own resolveCurrent()): still gone — a clean, genuine
+    // death, no reappearance of the original. Relative 5 (the postcheck):
+    // a replacement is visible. Relative 6+ (retainCurrent's own peek):
+    // that replacement has already vanished again.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 4) return [];
+      if (relative === 5) return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+      return [];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(onStopped).not.toContain(key); // the postcheck's own (by-then-accurate) sighting correctly suppressed the report
+    expect(herd.trackedPaneId(key)).toBeUndefined(); // retainCurrent's own fresh peek found nothing to adopt — it did not trust the postcheck's already-stale "replacement:p1" reading
+  });
+
+  test("review finding (Wroos Bit + task-review-opus, exact head 81925b01): churn between the postcheck and retainCurrent's own peek adopts the pane that is ACTUALLY current, not the postcheck's stale reading", async () => {
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-REPLACEMENT-CHURNS-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1-4: gone (both census ticks + precheck + stop()'s own
+    // resolveCurrent()). Relative 5 (the postcheck): `replacement:p1` is
+    // visible. Relative 6+ (retainCurrent's own peek, and anything after):
+    // `replacement:p1` has already been superseded by `replacement:p2` —
+    // a second, distinct raced replacement.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 4) return [];
+      if (relative === 5) return [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }];
+      return [{ pane_id: "replacement:p2", cwd: spawnedCwd, agent: "claude" }];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+
+    expect(onStopped).not.toContain(key);
+    expect(herd.trackedPaneId(key)).toBe("replacement:p2"); // adopted what retainCurrent's OWN peek actually found, not the postcheck's already-superseded "replacement:p1"
+    expect(await herd.paneFor(key)).toBe("replacement:p2");
+  });
+
   test("review finding (John 58360, uncertain observations stay side-effect-free): a postcheck that comes back complete:false — even with the id itself absent — never reports a stop", async () => {
     // A DIFFERENT, unrelated worker (PENDING-ELSEWHERE-1) stays
     // launch_pending throughout — keeping the postcheck's own `complete`

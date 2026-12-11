@@ -112,11 +112,31 @@ export interface Herd {
    * to call AFTER its postcheck has already proven something new answers
    * to this id — see `HerdrHerd.retainCurrent`'s own doc comment for why
    * it must never be called unconditionally right after every `stop()`.
-   * Optional; a `Herd` without it (every fixture before this ticket) simply
-   * never retains cross-tick lifecycle identity for a raced replacement —
-   * cleanup's close/report safety is unaffected either way.
+   * `excludePaneId`, when given, is the pane id the lifecycle held
+   * immediately before the stop attempt — identity that must NEVER be
+   * re-adopted even if it's still (or again) visible, since that would be
+   * a stale/lagging sighting of the very pane the stop just targeted, not
+   * a genuine replacement (Wroos Bit + task-review-opus, exact head
+   * 81925b01). Optional; a `Herd` without it (every fixture before this
+   * ticket) simply never retains cross-tick lifecycle identity for a
+   * raced replacement — cleanup's close/report safety is unaffected
+   * either way.
    */
-  retainCurrent?(id: string): Promise<void>;
+  retainCurrent?(id: string, excludePaneId?: string): Promise<void>;
+  /**
+   * FACTORY-1052 follow-up: the lifecycle's own CACHED pane identity for
+   * `id` (`ManagedHerdrLifecycle.current?.paneId`), synchronous and
+   * read-only — never an `agent.list()` RPC, never `resolveCurrent()`.
+   * Exists so `reconcile-disabled-rules.ts` can capture, immediately
+   * before attempting `herd.stop()`, exactly which pane that stop is
+   * about to target — `paneFor()` cannot serve this purpose, because once
+   * a fresh snapshot stops corroborating the cached identity (precisely
+   * the condition that makes an id a dead-pane candidate in the first
+   * place), `paneFor()`'s own live-list filtering returns nothing for it.
+   * Optional; a `Herd` without it simply never excludes a pane from
+   * `retainCurrent`'s re-adoption.
+   */
+  trackedPaneId?(id: string): string | undefined;
   frozen?(ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Issues that currently have a butchr-managed agent running. */
   runningIssues(): Promise<string[]>;
@@ -2159,16 +2179,49 @@ export class HerdrHerd implements Herd {
    * which depends on a stale identity NOT surviving `stop()`).
    *
    * Only the dead-pane cleanup path in `reconcile-disabled-rules.ts` calls
-   * this, and only AFTER its own postcheck census has already proven (via
-   * a fresh, independent `agent.list()`) that something now answers to
-   * this id's cwd — at which point adopting it is safe REGARDLESS of
-   * close-propagation timing, because the precheck immediately before
-   * `herd.stop()` already proved NOTHING answered to this cwd at that
-   * point; whatever the postcheck now finds cannot be a lingering sighting
-   * of the pane this exact `stop()` call just targeted.
+   * this, after its own postcheck census has already shown something now
+   * answers to this id's cwd.
+   *
+   * Showstopper review finding (Wroos Bit + task-review-opus, PR #840,
+   * exact head 81925b01): the PRECEDING paragraph's claim — that the
+   * precheck's earlier absence proves a later postcheck sighting can't be
+   * the same pane `stop()` just targeted — is false. `ManagedHerdrLifecycle
+   * .stop()`'s own `resolveCurrent()` is itself a fresh, independent
+   * `agent.list()` call; the real sequence can be: precheck sees nothing
+   * (`[]`) → stop()'s OWN resolveCurrent() sees the original pane P after
+   * all (herdr list reads are not perfectly monotonic) → `pane.close(P)`
+   * is issued and `.active` cleared → the postcheck runs before P's close
+   * has propagated out of `agent.list()` and still sees P → naively
+   * calling `resolveCurrent()` here would re-adopt P itself, undoing the
+   * cleanup this whole mechanism exists to perform.
+   *
+   * `excludePaneId` closes this: callers pass the pane id the lifecycle
+   * held IMMEDIATELY BEFORE `herd.stop()` was attempted (i.e. the pane
+   * `stop()` targeted). This method does its OWN read-only `agent.list()`
+   * peek first — never through `resolveCurrent()`, so it cannot itself
+   * mutate `.active` — and only proceeds to the real, mutating
+   * `resolveCurrent()` call when the live pane at this cwd is a pane_id
+   * DIFFERENT from `excludePaneId`. A live pane that's absent, or that IS
+   * `excludePaneId` (a stale sighting of the very pane just closed), is
+   * left exactly as `stop()` left it: `.active` undefined, self-healing
+   * later the same way any other caller's `resolveCurrent()` would.
    */
-  async retainCurrent(issue: string): Promise<void> {
+  async retainCurrent(issue: string, excludePaneId?: string): Promise<void> {
+    const { agents } = await this.herdr.agent.list();
+    const found = agents.find((a) => agentIdOfWorkspacePath(a.cwd ?? null) === issue);
+    if (!found?.pane_id || found.pane_id === excludePaneId) return;
     await this.lifecycle(issue).resolveCurrent();
+  }
+
+  /**
+   * FACTORY-1052 follow-up: synchronous, read-only — the lifecycle's own
+   * CACHED pane identity, exactly what `resolveCurrent()` matches against
+   * and what `stop()` is about to target/clear. See the `Herd` interface's
+   * own doc comment for why `paneFor()` (a live-list-filtered projection)
+   * cannot serve this same purpose.
+   */
+  trackedPaneId(issue: string): string | undefined {
+    return this.lifecycles.get(issue)?.current?.paneId;
   }
 
   async paneFor(issue: string): Promise<string | null> {

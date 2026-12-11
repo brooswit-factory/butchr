@@ -96,6 +96,24 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
      const precheck=await herd.ruleCensus();
      if(!(precheck.deadLifecyclePaneIds??[]).includes(id))return;
     }
+    // Showstopper finding (Wroos Bit + task-review-opus, exact head
+    // 81925b01): this precheck's absence does NOT prove a later postcheck
+    // sighting can't be the exact pane `herd.stop()` targets below —
+    // `herd.stop()`'s own internal `resolveCurrent()` is itself a fresh,
+    // independent `agent.list()` call, so the real pane can reappear
+    // there, get closed, and then still be visible in the postcheck while
+    // its close propagates. Capturing the targeted pane's identity HERE,
+    // immediately before the attempt, is what lets `retainCurrent` below
+    // tell "a stale sighting of the pane we just closed" apart from "a
+    // genuine replacement" — see `HerdrHerd.retainCurrent`'s own doc
+    // comment. `trackedPaneId`, NOT `paneFor`: by now this id's own
+    // lifecycle-staleness condition (the reason it's a candidate at all)
+    // means a fresh snapshot does NOT corroborate the cached identity,
+    // so `paneFor()`'s live-list-filtered projection would already read
+    // back nothing — only the lifecycle's own still-cached identity
+    // (unaffected until `herd.stop()` actually runs) has the value worth
+    // excluding.
+    const targetedPane=herd.trackedPaneId?.(id);
     await herd.stop(id,lease);
     // Second check, AFTER the attempt and before reporting it: drovr's
     // `stop()` resolves successfully whether or not it actually found a
@@ -114,23 +132,22 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
     if(herd.ruleCensus){
      const postcheck=await herd.ruleCensus();
      if(!postcheck.complete||postcheck.ids.includes(id)){
-      // Showstopper finding (Wroos Bit, PR #840, exact head d6be9804):
-      // suppressing the report here is not enough on its own — drovr's
+      // Suppressing the report here is not enough on its own — drovr's
       // `stop()` already cleared this id's lifecycle `.active`
       // unconditionally, so without this, the lifecycle itself "forgets"
-      // a replacement that raced the stop RPC until some unrelated later
-      // call happens to re-resolve it. `postcheck.ids.includes(id)` is
-      // exactly the proof `retainCurrent` needs to act safely: the
-      // precheck above already established nothing answered to this id's
-      // cwd immediately before `herd.stop()` ran, so whatever this fresh
-      // postcheck now finds cannot be a lingering sighting of the pane
-      // that exact call just targeted — see `HerdrHerd.retainCurrent`'s
-      // own doc comment for why it must never run unconditionally. A
-      // `complete:false` postcheck (the other branch of this condition)
-      // means the id itself is absent, so there is nothing to retain —
-      // `retainCurrent` is skipped, matching `resolveCurrent()`'s own
-      // no-op-when-nothing-found behaviour.
-      if(postcheck.ids.includes(id))await herd.retainCurrent?.(id);
+      // a genuine replacement that raced the stop RPC until some
+      // unrelated later call happens to re-resolve it. `targetedPane`
+      // (captured above, before `herd.stop()` ran) is passed through as
+      // `excludePaneId` so `retainCurrent` can tell a genuine replacement
+      // apart from a stale/lagging sighting of the exact pane this call
+      // just targeted — see `HerdrHerd.retainCurrent`'s own doc comment
+      // for why `postcheck.ids.includes(id)` alone is NOT sufficient
+      // proof (the showstopper this fixes). A `complete:false` postcheck
+      // (the other branch of this condition) means the id itself is
+      // absent, so there is nothing to retain — `retainCurrent` is
+      // skipped, matching `resolveCurrent()`'s own no-op-when-nothing-
+      // found behaviour.
+      if(postcheck.ids.includes(id))await herd.retainCurrent?.(id,targetedPane);
       return;
      }
     }

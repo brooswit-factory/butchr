@@ -1034,7 +1034,8 @@ export function scopedHerd(herd: Herd, ownsId: (id: string) => boolean): Herd {
     // the other optional members above — `reconcileDisabledRules`'s own
     // dead-pane cleanup path (its only consumer) must reach the REAL
     // `herd.retainCurrent`, not a silently-dropped `undefined`.
-    ...(herd.retainCurrent ? { retainCurrent: (id: string) => herd.retainCurrent!(id) } : {}),
+    ...(herd.retainCurrent ? { retainCurrent: (id: string, excludePaneId?: string) => herd.retainCurrent!(id, excludePaneId) } : {}),
+    ...(herd.trackedPaneId ? { trackedPaneId: (id: string) => herd.trackedPaneId!(id) } : {}),
   };
 }
 
