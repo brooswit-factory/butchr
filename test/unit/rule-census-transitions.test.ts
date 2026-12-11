@@ -32,13 +32,14 @@ function fakeHerdr() {
   const createdWorkspaceId = "w9";
   let listCallCount = 0;
   let listOverride: ((call: number) => Array<{ name?: string; pane_id?: string; cwd?: string; workspace_id?: string; agent?: string; launch_pending?: boolean }> | undefined) | undefined;
+  const closed: string[] = [];
   const client = {
     agent: {
       list: async () => { listCallCount++; const override = listOverride?.(listCallCount); return { agents: (override ?? agents).slice() }; },
       start: async (p: any) => { agents.push({ name: p.name, pane_id: p.pane_id, ...(createdCwd !== undefined ? { cwd: createdCwd } : {}), workspace_id: createdWorkspaceId, agent: "claude" }); },
     },
     pane: {
-      close: async () => {},
+      close: async (p: any) => { closed.push(typeof p === "string" ? p : p?.pane_id); },
       read: async () => ({ read: { text: "" } }),
       reportAgentSession: async () => ({}),
     },
@@ -48,7 +49,7 @@ function fakeHerdr() {
       reportMetadata: async () => ({}),
     },
   };
-  return { client: client as any, agents, setListOverride: (fn: typeof listOverride) => { listOverride = fn; }, listCallCount: () => listCallCount };
+  return { client: client as any, agents, closed, setListOverride: (fn: typeof listOverride) => { listOverride = fn; }, listCallCount: () => listCallCount };
 }
 
 describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane proven gone recovers (FACTORY-1052 follow-up)", () => {
@@ -134,5 +135,22 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
 
     expect(onStopped).not.toContain(key); // drovr's own identity match means the replacement pane is never touched and onStopped never fires for it
     expect(f.listCallCount()).toBeGreaterThanOrEqual(3); // proves the stop attempt's own resolveCurrent() actually raced the replacement — not short-circuited before reaching it
+    // John (58353): "no destructive RPC" and "replacement tracking", not
+    // just absence of onStopped. `pane.close` is the one destructive RPC
+    // drovr's `stop()` can issue — confirm it was NEVER called on the
+    // replacement's pane_id (or at all, since the only candidate it could
+    // legitimately close is the OLD, already-gone pane, which was never a
+    // live pane_id to close either).
+    expect(f.closed).not.toContain("replacement:p1");
+    expect(f.closed).toEqual([]);
+    // Replacement tracking: once the live list keeps reporting the
+    // replacement pane (no longer racing — steady state), a fresh census
+    // correctly re-adopts it as `key`'s current worker, proving the
+    // uncleared `this.active` from the old pane didn't strand tracking of
+    // the real, live replacement.
+    f.setListOverride(() => [{ pane_id: "replacement:p1", cwd: spawnedCwd, agent: "claude" }]);
+    const after = await herd.ruleCensus();
+    expect(after.complete).toBe(true);
+    expect(after.ids).toContain(key);
   });
 });
