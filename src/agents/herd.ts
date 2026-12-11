@@ -105,6 +105,18 @@ export interface Herd {
    * offers any dead-pane cleanup candidates.
    */
   ruleCensus?():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds?:readonly string[]}>;
+  /**
+   * FACTORY-1052 follow-up: re-adopts whatever a fresh `agent.list()` shows
+   * at this id's cwd into its lifecycle's own tracked identity. Exists
+   * solely for the dead-pane cleanup path in `reconcile-disabled-rules.ts`
+   * to call AFTER its postcheck has already proven something new answers
+   * to this id — see `HerdrHerd.retainCurrent`'s own doc comment for why
+   * it must never be called unconditionally right after every `stop()`.
+   * Optional; a `Herd` without it (every fixture before this ticket) simply
+   * never retains cross-tick lifecycle identity for a raced replacement —
+   * cleanup's close/report safety is unaffected either way.
+   */
+  retainCurrent?(id: string): Promise<void>;
   frozen?(ids: readonly string[]): Promise<ReadonlySet<string>>;
   /** Issues that currently have a butchr-managed agent running. */
   runningIssues(): Promise<string[]>;
@@ -2124,6 +2136,39 @@ export class HerdrHerd implements Herd {
       this.freezeWatches.get(issue)?.close();this.freezeWatches.delete(issue);
       this.refused.delete(issue);
     }));
+  }
+
+  /**
+   * Review finding (Wroos Bit, PR #840, exact head d6be9804): drovr's own
+   * `stop()` unconditionally clears the lifecycle's `.active` even when
+   * `resolveCurrent()`'s identity match misses and nothing gets closed —
+   * the exact shape of a replacement that raced the stop call onto the
+   * same cwd. Left alone, the lifecycle "forgets" that replacement until
+   * some UNRELATED later call (`prompt`/`start`/`awaitLaunchSettled`)
+   * happens to call `resolveCurrent()` again — `ruleCensus()`'s own
+   * `lifecycle.current` read never triggers that refresh itself.
+   *
+   * This is deliberately NOT folded into `stop()` above and run
+   * unconditionally for every caller: `resolveCurrent()`'s own cwd-fallback
+   * re-adopts whatever `agent.list()` still reports at this cwd, which is
+   * indistinguishable from the very pane `stop()` just asked herdr to
+   * close if that close hasn't yet propagated through `agent.list()` —
+   * calling it blindly right after every `stop()` would silently UNDO the
+   * stop by re-adopting the same, now-closing pane as "current" again
+   * (caught by `herd.test.ts`'s FACTORY-720 crash-loop-respawn regression,
+   * which depends on a stale identity NOT surviving `stop()`).
+   *
+   * Only the dead-pane cleanup path in `reconcile-disabled-rules.ts` calls
+   * this, and only AFTER its own postcheck census has already proven (via
+   * a fresh, independent `agent.list()`) that something now answers to
+   * this id's cwd — at which point adopting it is safe REGARDLESS of
+   * close-propagation timing, because the precheck immediately before
+   * `herd.stop()` already proved NOTHING answered to this cwd at that
+   * point; whatever the postcheck now finds cannot be a lingering sighting
+   * of the pane this exact `stop()` call just targeted.
+   */
+  async retainCurrent(issue: string): Promise<void> {
+    await this.lifecycle(issue).resolveCurrent();
   }
 
   async paneFor(issue: string): Promise<string | null> {

@@ -177,6 +177,20 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(f.closed).not.toContain("replacement:p1");
     expect(f.closed).toEqual([]); // drovr's own identity match means the replacement pane is never destructively closed either
 
+    // Showstopper finding (Wroos Bit, PR #840, exact head d6be9804): the
+    // prior cut of this test proved only the absence of a close/callback
+    // plus aggregate census membership — neither of which proves the
+    // LIFECYCLE itself still tracks the replacement, since `ruleCensus()`'s
+    // `ids`/`complete` are rebuilt from a fresh cwd-matched `agent.list()`
+    // scan regardless of what `this.lifecycles` holds. `herd.stop()` now
+    // calls `resolveCurrent()` immediately after drovr's own `stop()`
+    // (src/agents/herd.ts), re-adopting the raced replacement's identity
+    // right then — `herd.paneFor()` (which reads `this.lifecycles.get(id)
+    // .current.paneId`, not a fresh scan) is the direct, call-site-specific
+    // proof that identity was actually restored, not merely that nothing
+    // destructive happened.
+    expect(await herd.paneFor(key)).toBe("replacement:p1");
+
     // Replacement tracking: once the live list keeps reporting the
     // replacement pane (no longer racing — steady state), a fresh census
     // correctly re-adopts it as `key`'s current worker, proving the
@@ -186,6 +200,7 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     const after = await herd.ruleCensus();
     expect(after.complete).toBe(true);
     expect(after.ids).toContain(key);
+    expect(await herd.paneFor(key)).toBe("replacement:p1");
   });
 
   test("review finding (John 58360, uncertain observations stay side-effect-free): a postcheck that comes back complete:false — even with the id itself absent — never reports a stop", async () => {

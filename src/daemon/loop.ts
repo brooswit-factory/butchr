@@ -1030,6 +1030,11 @@ export function scopedHerd(herd: Herd, ownsId: (id: string) => boolean): Herd {
     // immediately above is — `reconcileNow`'s own read of this (just above,
     // in this same function) is production's only consumer.
     ...(herd.lastFreshSpawnResumed ? { lastFreshSpawnResumed: (issue: string) => herd.lastFreshSpawnResumed!(issue) } : {}),
+    // FACTORY-1052 follow-up: forwarded explicitly for the SAME reason as
+    // the other optional members above — `reconcileDisabledRules`'s own
+    // dead-pane cleanup path (its only consumer) must reach the REAL
+    // `herd.retainCurrent`, not a silently-dropped `undefined`.
+    ...(herd.retainCurrent ? { retainCurrent: (id: string) => herd.retainCurrent!(id) } : {}),
   };
 }
 

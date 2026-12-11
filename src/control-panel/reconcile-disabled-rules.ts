@@ -113,7 +113,26 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
     // side-effect-free rather than being treated as license to report.
     if(herd.ruleCensus){
      const postcheck=await herd.ruleCensus();
-     if(!postcheck.complete||postcheck.ids.includes(id))return;
+     if(!postcheck.complete||postcheck.ids.includes(id)){
+      // Showstopper finding (Wroos Bit, PR #840, exact head d6be9804):
+      // suppressing the report here is not enough on its own — drovr's
+      // `stop()` already cleared this id's lifecycle `.active`
+      // unconditionally, so without this, the lifecycle itself "forgets"
+      // a replacement that raced the stop RPC until some unrelated later
+      // call happens to re-resolve it. `postcheck.ids.includes(id)` is
+      // exactly the proof `retainCurrent` needs to act safely: the
+      // precheck above already established nothing answered to this id's
+      // cwd immediately before `herd.stop()` ran, so whatever this fresh
+      // postcheck now finds cannot be a lingering sighting of the pane
+      // that exact call just targeted — see `HerdrHerd.retainCurrent`'s
+      // own doc comment for why it must never run unconditionally. A
+      // `complete:false` postcheck (the other branch of this condition)
+      // means the id itself is absent, so there is nothing to retain —
+      // `retainCurrent` is skipped, matching `resolveCurrent()`'s own
+      // no-op-when-nothing-found behaviour.
+      if(postcheck.ids.includes(id))await herd.retainCurrent?.(id);
+      return;
+     }
     }
     await onStopped?.(id);
    })();
