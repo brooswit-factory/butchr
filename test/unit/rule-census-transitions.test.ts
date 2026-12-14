@@ -617,4 +617,61 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     // >=60s on its own — only now does the stop actually proceed.
     expect(onStopped).toContain(key);
   });
+
+  test("review finding (task-review-opus, PR #840 comment, exact head 23cbf2c6): a THROWN action-time precheck clears that candidate's prior grace, same as a thrown top-level census", async () => {
+    // Two qualifying observations make A eligible, but this time the
+    // precheck itself THROWS (a failed RPC, not merely "no candidate
+    // found") — an UNKNOWN exactly like a failed top-level census, which
+    // already resets the WHOLE guard via `DeadPaneGuard.reset()` in
+    // reconcile-disabled-rules.ts's own try/catch. This per-id precheck
+    // had no equivalent: the throw propagated straight to the outer
+    // failure-recording catch, leaving THIS id's already-confirmed grace
+    // entry untouched for the next successful tick to resume from.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-GRACE-PRECHECK-THROWS-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1 (tick 1's census) and 2 (tick 2's census): A missing both
+    // times — eligible at tick 2. Relative 3 (tick 2's own precheck): the
+    // read itself THROWS. Relative 4 (tick 3's census) and 5 (tick 4's
+    // census): A missing again — a fresh grace period, since the throw
+    // must have cleared the prior count. Relative 6+ (tick 4's own
+    // precheck, stop()'s resolveCurrent(), and the postcheck): A stays
+    // consistently missing, so the stop proceeds and is reported.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative === 3) throw new Error("synthetic action-time census failure");
+      return [];
+    });
+
+    const onStopped: string[] = [];
+    const failures: unknown[] = [];
+    const result1 = await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    failures.push(...result1.failures);
+    now += 61_000;
+    const result2 = await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    failures.push(...result2.failures);
+    expect(f.listCallCount() - baseline).toBe(3); // tick 1's census, tick 2's census, tick 2's precheck — the throw aborts before any stop() attempt
+    expect(failures.length).toBe(1); // the throw is still recorded as a failure, exactly as before this fix
+    expect(onStopped).not.toContain(key);
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 3: A missing again, but this is only a FRESH first observation
+    // (the thrown precheck cleared the prior count) — not yet eligible,
+    // so no precheck/stop is attempted here either.
+    expect(f.listCallCount() - baseline).toBe(4);
+    expect(onStopped).not.toContain(key);
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 4: A's second FRESH consecutive observation, now spanning
+    // >=60s on its own — only now does the stop actually proceed.
+    expect(onStopped).toContain(key);
+  });
 });

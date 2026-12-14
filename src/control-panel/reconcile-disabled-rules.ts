@@ -109,7 +109,22 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
     // point — demanding `complete:true` before ever attempting a stop
     // would reject every genuine candidate too.
     if(herd.ruleCensus){
-     const precheck=await herd.ruleCensus();
+     // Review finding (task-review-opus, PR #840 comment, exact head
+     // 23cbf2c6): a THROWN precheck is, exactly like a thrown top-level
+     // census, an UNKNOWN rather than a confirmation of absence — but
+     // unlike the top-level census's own try/catch (which calls
+     // `deadPaneGuard.reset()`), this per-id precheck previously had no
+     // catch of its own: the throw propagated straight out to the outer
+     // `try{await work;}catch(error){failures.push(...)}` below, which
+     // records the failure but never touches the guard, leaving this id's
+     // already-confirmed grace entry intact for the next successful tick
+     // to resume from. Clearing here, then rethrowing (so the existing
+     // failure-recording behaviour is unchanged), is what makes a failed
+     // action-time read invalidate the confirmation exactly like a failed
+     // top-level census does.
+     let precheck;
+     try{precheck=await herd.ruleCensus();}
+     catch(error){deadPaneGuard.clear(id);throw error;}
      const stillTracked=panesOf(precheck).find((p)=>p.id===id);
      // Review finding (John, 58694): checking the bare id alone is not
      // enough any more — it would let a BRAND NEW, independently-arrived
