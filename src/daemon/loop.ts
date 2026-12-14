@@ -1002,7 +1002,7 @@ export function scopedHerd(herd: Herd, ownsId: (id: string) => boolean): Herd {
   // `scopedHerd`) but is forwarded here too, now that it's been audited.
   return {
     ...(herd.ruleRuntime?{ruleRuntime:()=>herd.ruleRuntime!().scope(ownsId)}:{}),
-    ...(herd.ruleCensus?{ruleCensus:async()=>{const c=await herd.ruleCensus!();return {...c,ids:c.ids.filter(ownsId),...(c.deadLifecyclePaneIds?{deadLifecyclePaneIds:c.deadLifecyclePaneIds.filter(ownsId)}:{})};}}:{}),
+    ...(herd.ruleCensus?{ruleCensus:async()=>{const c=await herd.ruleCensus!();return {...c,ids:c.ids.filter(ownsId),...(c.deadLifecyclePaneIds?{deadLifecyclePaneIds:c.deadLifecyclePaneIds.filter(ownsId)}:{}),...(c.deadLifecyclePanes?{deadLifecyclePanes:c.deadLifecyclePanes.filter((p)=>ownsId(p.id))}:{})};}}:{}),
     ...(herd.frozen ? {frozen:(ids:readonly string[])=>herd.frozen!(ids.filter(ownsId))} : {}),
     runningIssues: async () => (await herd.runningIssues()).filter(ownsId),
     staleIssues: async () => (await herd.staleIssues()).filter((s) => ownsId(s.issue)),

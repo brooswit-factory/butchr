@@ -18,8 +18,20 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
  if(!herd.ruleCensus){policy.census({ids:[],complete:false});return {failures:[],running:[]};}
  const deadPaneGuard=deadPaneGuards.get(herd)??new DeadPaneGuard();deadPaneGuards.set(herd,deadPaneGuard);
  let running:readonly string[]=[];
- let deadLifecyclePaneIds:readonly string[]=[];
- try{const census=await herd.ruleCensus();running=census.ids;deadLifecyclePaneIds=census.deadLifecyclePaneIds??[];policy.census(census);}
+ // Review finding (John, 58694): a `Herd` that only ever offered
+ // `deadLifecyclePaneIds` (no `deadLifecyclePanes`) — every fixture from
+ // before this follow-up — still needs a coherent pane identity per id for
+ // `DeadPaneGuard.observe()`'s new signature. A synthetic `paneId` equal to
+ // the bare id itself reproduces exactly the old, identity-blind behaviour
+ // for those fixtures (the same string every observation, so repeated
+ // sightings under the same id still accumulate grace exactly as before);
+ // it is never a real pane id and never compared against one.
+ let deadLifecyclePanes:readonly {id:string;paneId:string}[]=[];
+ try{
+  const census=await herd.ruleCensus();running=census.ids;
+  deadLifecyclePanes=census.deadLifecyclePanes??(census.deadLifecyclePaneIds??[]).map((id)=>({id,paneId:id}));
+  policy.census(census);
+ }
  // Review finding (task-review-opus): a thrown/failed snapshot is not a
  // confirmation of absence, but it is NOT a no-op for the guard either —
  // it is an UNKNOWN that must invalidate any in-progress count, or a
@@ -27,6 +39,10 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
  // an unobserved gap. `reset()` clears every tracked candidate so the
  // next successful observation, for anyone, starts a fresh first count.
  catch(error){policy.census({ids:[],complete:false});deadPaneGuard.reset();throw error;}
+ // Same fallback as the top-level census above, reused by the precheck
+ // below so a `deadLifecyclePaneIds`-only `Herd` gets the identical
+ // synthetic pane identity at both read sites.
+ const panesOf=(c:{deadLifecyclePaneIds?:readonly string[];deadLifecyclePanes?:readonly {id:string;paneId:string}[]}):readonly {id:string;paneId:string}[]=>c.deadLifecyclePanes??(c.deadLifecyclePaneIds??[]).map((id)=>({id,paneId:id}));
  const lease=policy.generation(),failures:ReconcileFailure[]=[];
  const pending=stopping.get(herd)??new Map<string,Promise<void>>();stopping.set(herd,pending);
  for(const id of policy.disabledWorkers(lease).filter(owns)){
@@ -60,7 +76,7 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
  // this exactly on the same footing as the disabled-workers loop just
  // above: `protectStop` is re-checked, under the CURRENT policy/lease, at
  // the moment of action, not the moment of decision.
- for(const id of deadPaneGuard.observe(deadLifecyclePaneIds.filter(owns),now())){
+ for(const {id,paneId} of deadPaneGuard.observe(deadLifecyclePanes.filter((p)=>owns(p.id)),now())){
   let work=pending.get(id);
   if(!work){
    work=(async()=>{
@@ -94,7 +110,19 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
     // would reject every genuine candidate too.
     if(herd.ruleCensus){
      const precheck=await herd.ruleCensus();
-     if(!(precheck.deadLifecyclePaneIds??[]).includes(id))return;
+     const stillTracked=panesOf(precheck).find((p)=>p.id===id);
+     // Review finding (John, 58694): checking the bare id alone is not
+     // enough any more — it would let a BRAND NEW, independently-arrived
+     // candidate under this same id (one that has never itself completed
+     // a grace period) borrow the stop this id's PRIOR pane already earned
+     // grace for. The precheck must reconfirm the SAME tracked pane id
+     // `deadPaneGuard.observe()` actually granted grace to, not merely
+     // that "some" candidate still answers to this id. A mismatch here —
+     // same id, different (or no) pane — is a genuine contradiction of
+     // the confirmation that made `id` eligible, so it explicitly clears
+     // this id's accumulated grace rather than leaving it to be silently
+     // reused by whatever candidate shows up under this id next.
+     if(!stillTracked||stillTracked.paneId!==paneId){deadPaneGuard.clear(id);return;}
     }
     // Showstopper finding (Wroos Bit + task-review-opus, exact head
     // 81925b01): this precheck's absence does NOT prove a later postcheck

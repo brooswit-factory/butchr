@@ -497,4 +497,124 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     expect(onStopped).not.toContain(key); // the id itself is absent, but the postcheck's own complete:false means this is still not reported
     expect(f.closed).toEqual([]);
   });
+
+  test("review finding (John 58694, exact head 14938943): A missing at T+0, replacement B adopted between samples and first missing at T+61 — no stop until B independently completes its own grace period", async () => {
+    // `DeadPaneGuard` used to key grace purely by the bare issue id, so A's
+    // single "missing" observation at tick 1 could combine with B's
+    // single, UNRELATED "missing" observation at tick 2 to satisfy
+    // GRACE_OBSERVATIONS=2 — stopping B before B had ever been observed
+    // missing twice itself. Binding each grace entry to the specific pane
+    // id observed is what makes a pane swap between samples restart the
+    // count rather than complete it.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-GRACE-PANE-SWAP-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1 (tick 1's own census): A gone, first observation — not
+    // yet eligible, so tick 1 makes no further calls. Relative 2 (the
+    // manual `herd.stop()` below, exercised between samples to model some
+    // OTHER mechanism adopting a replacement — its own `resolveCurrent()`):
+    // still gone, a clean death. Relative 3-4 (the manual
+    // `herd.retainCurrent()` below — its peek, then its own mutating
+    // `resolveCurrent()`): a genuine replacement B is now visible and gets
+    // adopted. Relative 5+ (tick 2's own census, and everything after): B
+    // itself is missing too — B's own grace period starts fresh.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative <= 2) return [];
+      if (relative === 3 || relative === 4) return [{ pane_id: "replacement:B", cwd: spawnedCwd, agent: "claude" }];
+      return [];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    expect(f.listCallCount() - baseline).toBe(1); // tick 1: just the one census read, A's first observation, not yet eligible
+
+    // Between samples: some other mechanism (not this guard) stops the
+    // dead A and adopts a genuine replacement B.
+    await herd.stop(key);
+    await herd.retainCurrent(key);
+    expect(f.listCallCount() - baseline).toBe(4);
+    expect(herd.trackedPaneId(key)).toBe("replacement:B");
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 2 sees B missing — but B's own count is only 1 (the paneId
+    // mismatch against A's stale entry reset it), so it is NOT yet
+    // eligible: no precheck, no stop attempt, nothing reported.
+    expect(f.listCallCount() - baseline).toBe(5);
+    expect(onStopped).not.toContain(key);
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 3: B's SECOND consecutive observation, now spanning >=60s on
+    // its own — B independently completes its own grace period, and ONLY
+    // now is a stop attempted and reported.
+    expect(onStopped).toContain(key);
+  });
+
+  test("review finding (John 58694, exact head 14938943): a contradictory action-time census with no candidate clears that candidate's previously accumulated grace", async () => {
+    // A completes its own grace period (two observations spanning >=60s),
+    // but the precheck — the action-time census read immediately before
+    // the actual stop attempt — contradicts it, finding A no longer a
+    // candidate at all. That contradiction must explicitly clear A's
+    // accumulated grace, not merely abort this one attempt: a LATER,
+    // independent re-confirmation of the exact same pane must restart from
+    // a fresh first observation, never resume from the contradicted count.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const key = "FIXTURE-GRACE-CONTRADICTION-CLEARS-1";
+    await herd.spawn({ key, issuetype: "Task", summary: "s", parent: null });
+    const originalPane = f.agents[0]!.pane_id!;
+    const spawnedCwd = f.agents[0]!.cwd!;
+    const baseline = f.listCallCount();
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1 (tick 1's census) and 2 (tick 2's census): A missing both
+    // times — two consecutive observations spanning 61s, A becomes
+    // eligible at tick 2. Relative 3 (tick 2's own precheck, the
+    // action-time read): A has reappeared — a genuine contradiction of the
+    // confirmation that just made it eligible. Relative 4 (tick 3's
+    // census) and 5 (tick 4's census): A missing again — if the
+    // contradiction had NOT cleared A's prior grace, tick 3 alone would
+    // already be a third consecutive "missing" observation and would
+    // immediately re-trigger; with the fix, tick 3 alone is only a FRESH
+    // first observation, requiring tick 4 to complete a new grace period.
+    // Relative 6+ (tick 4's own precheck, stop()'s resolveCurrent(), and
+    // the postcheck): consistently missing, the stop proceeds and reports.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative === 3) return [{ pane_id: originalPane, cwd: spawnedCwd, agent: "claude" }];
+      return [];
+    });
+
+    const onStopped: string[] = [];
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    expect(f.listCallCount() - baseline).toBe(3); // tick 1's census, tick 2's census, tick 2's precheck — the contradiction aborts before any stop() attempt
+    expect(onStopped).not.toContain(key); // the contradicted attempt is never reported
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 3: A missing again, but this is only a FRESH first observation
+    // (the contradiction cleared the prior count) — not yet eligible, so
+    // no precheck/stop is attempted here either.
+    expect(f.listCallCount() - baseline).toBe(4);
+    expect(onStopped).not.toContain(key);
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 4: A's second FRESH consecutive observation, now spanning
+    // >=60s on its own — only now does the stop actually proceed.
+    expect(onStopped).toContain(key);
+  });
 });

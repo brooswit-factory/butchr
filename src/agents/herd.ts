@@ -103,8 +103,17 @@ export interface Herd {
    * a subset of the ids `complete=false` can be attributed to. Optional;
    * a `Herd` without it (every fixture before this ticket) simply never
    * offers any dead-pane cleanup candidates.
+   *
+   * `deadLifecyclePanes` names the SAME condition-(c) ids together with the
+   * specific pane id each one's own lifecycle still claims — added per
+   * John's 58694 finding so `DeadPaneGuard` can bind grace to one tracked
+   * pane identity, not just the bare issue id (a pane swap between two
+   * grace observations must never satisfy the grace period by combining
+   * two different panes' single observations). `deadLifecyclePaneIds`
+   * stays for callers/fixtures that only need the ids; `deadLifecyclePanes`
+   * is its pane-identity-aware superset, always naming the exact same ids.
    */
-  ruleCensus?():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds?:readonly string[]}>;
+  ruleCensus?():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds?:readonly string[];deadLifecyclePanes?:readonly {id:string;paneId:string}[]}>;
   /**
    * FACTORY-1052 follow-up: re-adopts whatever a fresh `agent.list()` shows
    * at this id's cwd into its lifecycle's own tracked identity. Exists
@@ -1104,7 +1113,7 @@ export class HerdrHerd implements Herd {
     return map;
   }
 
-  async ruleCensus():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds:readonly string[]}>{
+  async ruleCensus():Promise<{ids:string[];complete:boolean;deadLifecyclePaneIds:readonly string[];deadLifecyclePanes:readonly {id:string;paneId:string}[]}>{
     const {agents}=await this.herdr.agent.list();const counts=new Map<string,number>();let complete=true;
     // FACTORY-1052 follow-up: bounded, transition-only diagnostic for WHY a
     // census came back incomplete — `inventoryComplete` (fed straight from
@@ -1138,9 +1147,10 @@ export class HerdrHerd implements Herd {
     // thrown/failed call never reaches this line at all, so a stale or
     // failed snapshot can never masquerade as a confirmation.
     const deadLifecyclePaneIds:string[]=[];
-    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;censusIncompleteReason??=`${id}: locally tracked lifecycle pane not corroborated by Herdr's live list (stale-entry candidate)`;deadLifecyclePaneIds.push(id);}
+    const deadLifecyclePanes:{id:string;paneId:string}[]=[];
+    for(const [id,lifecycle]of this.lifecycles)if(lifecycle.current?.paneId&&!counts.has(id)){counts.set(id,1);complete=false;censusIncompleteReason??=`${id}: locally tracked lifecycle pane not corroborated by Herdr's live list (stale-entry candidate)`;deadLifecyclePaneIds.push(id);deadLifecyclePanes.push({id,paneId:lifecycle.current.paneId});}
     if(complete!==this.lastRuleCensusComplete){if(this.lastRuleCensusComplete!==null)this.log?.(`  [census] inventory ${complete?'recovered: complete':'incomplete'}${complete?'':` — ${censusIncompleteReason??'reason not captured'}`}`);this.lastRuleCensusComplete=complete;}
-    return {ids:[...counts.keys()],complete,deadLifecyclePaneIds};
+    return {ids:[...counts.keys()],complete,deadLifecyclePaneIds,deadLifecyclePanes};
   }
 
   async runningIssues(): Promise<string[]> {
