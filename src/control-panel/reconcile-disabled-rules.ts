@@ -76,7 +76,24 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
  // this exactly on the same footing as the disabled-workers loop just
  // above: `protectStop` is re-checked, under the CURRENT policy/lease, at
  // the moment of action, not the moment of decision.
+ // Showstopper finding (Wroos Bit, PR #840 comment, exact head 2ddf1490):
+ // `ruleCensus()` is a GLOBAL inventory snapshot, not a per-id one — a
+ // thrown action-time precheck for one candidate says nothing in
+ // isolation about any OTHER candidate's own precheck in the same tick,
+ // but the prior cut cleared only the one id whose precheck happened to
+ // throw. Two eligible candidates A and B in the same tick, with A's
+ // precheck throwing and B's succeeding moments later, let B be stopped
+ // and reported on grace that accumulated before a failed, UNKNOWN
+ // snapshot — exactly the cross-unknown-gap confirmation the top-level
+ // census's own `reset()` exists to prevent. `inventoryInvalidated`,
+ // scoped to this one `reconcileDisabledRules` call, makes a thrown
+ // precheck invalidate the WHOLE guard (not just the one id) and stop
+ // processing any OTHER not-yet-started candidate from this same
+ // observation — exactly mirroring what a thrown top-level census above
+ // already does for the entire function.
+ let inventoryInvalidated=false;
  for(const {id,paneId} of deadPaneGuard.observe(deadLifecyclePanes.filter((p)=>owns(p.id)),now())){
+  if(inventoryInvalidated)break;
   let work=pending.get(id);
   if(!work){
    work=(async()=>{
@@ -118,13 +135,21 @@ export async function reconcileDisabledRules(herd:Herd, owns:(id:string)=>boolea
      // `try{await work;}catch(error){failures.push(...)}` below, which
      // records the failure but never touches the guard, leaving this id's
      // already-confirmed grace entry intact for the next successful tick
-     // to resume from. Clearing here, then rethrowing (so the existing
-     // failure-recording behaviour is unchanged), is what makes a failed
-     // action-time read invalidate the confirmation exactly like a failed
-     // top-level census does.
+     // to resume from.
+     //
+     // Showstopper finding (Wroos Bit, exact head 2ddf1490): clearing only
+     // THIS id (the prior cut) is not enough — `ruleCensus()` is a single
+     // GLOBAL snapshot, so a failure reading it casts doubt on every
+     // OTHER candidate this same tick was about to act on too, not just
+     // this one. `reset()` (the whole guard) plus `inventoryInvalidated`
+     // (stopping any further candidate in THIS tick's loop from even
+     // starting) is what actually matches the top-level census catch's
+     // own invariant: every failed read invalidates in-progress
+     // confirmation for every candidate, never just the one that happened
+     // to be unlucky enough to hit the failing call.
      let precheck;
      try{precheck=await herd.ruleCensus();}
-     catch(error){deadPaneGuard.clear(id);throw error;}
+     catch(error){deadPaneGuard.reset();inventoryInvalidated=true;throw error;}
      const stillTracked=panesOf(precheck).find((p)=>p.id===id);
      // Review finding (John, 58694): checking the bare id alone is not
      // enough any more — it would let a BRAND NEW, independently-arrived

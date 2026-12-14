@@ -674,4 +674,86 @@ describe("ruleCensus(): genuinely pending/duplicate stays incomplete vs. a pane 
     // >=60s on its own — only now does the stop actually proceed.
     expect(onStopped).toContain(key);
   });
+
+  test("showstopper (Wroos Bit, PR #840 comment, exact head 2ddf1490): A's failed action-time precheck invalidates grace for EVERY candidate this tick, not just A — B is neither stopped nor reported, and both restart fresh", async () => {
+    // `ruleCensus()` is one GLOBAL inventory snapshot — a failure reading
+    // it is not information about ONLY the one candidate whose precheck
+    // happened to hit the failing call. Two candidates, A and B, both
+    // become eligible in the same tick; A's precheck throws first, and
+    // the fix under test must stop B from ever being acted on in this
+    // same tick on the strength of grace that accumulated before this
+    // now-invalid, UNKNOWN snapshot — not merely clear A's own entry
+    // while leaving B's untouched.
+    const f = fakeHerdr();
+    const herd = new HerdrHerd(f.client, "http://localhost:7717/mcp", async () => {});
+    const keyA = "FIXTURE-TWO-CANDIDATE-A-1";
+    const keyB = "FIXTURE-TWO-CANDIDATE-B-1";
+    await herd.spawn({ key: keyA, issuetype: "Task", summary: "s", parent: null });
+    await herd.spawn({ key: keyB, issuetype: "Task", summary: "s", parent: null });
+    const baseline = f.listCallCount();
+    const stopCalls: string[] = [];
+    const realStop = herd.stop.bind(herd);
+    herd.stop = async (issue: string, ...rest: unknown[]) => { stopCalls.push(issue); return (realStop as any)(issue, ...rest); };
+
+    let now = 0;
+    { const _policy = buildPolicy(); herd.ruleRuntime = () => _policy; }
+
+    // Relative 1 (tick 1's census) and 2 (tick 2's census): both A and B
+    // missing both times — both become eligible at tick 2. Relative 3
+    // (A's own precheck, processed first since A was spawned first):
+    // THROWS. B's own precheck (which would otherwise be relative 4) is
+    // never reached at all this tick — the fix must abort before B's
+    // work even starts. Relative 4 (tick 3's census) and 5 (tick 4's
+    // census): both missing again, each starting a FRESH first
+    // observation (the throw must have reset the WHOLE guard, not just
+    // A). Relative 6-8: A's own precheck/stop/postcheck at tick 4,
+    // succeeding cleanly. Relative 9-11: B's own precheck/stop/postcheck
+    // at tick 4, also succeeding cleanly.
+    f.setListOverride((call) => {
+      const relative = call - baseline;
+      if (relative === 3) throw new Error("synthetic action-time census failure");
+      return [];
+    });
+
+    const onStopped: string[] = [];
+    const failures: unknown[] = [];
+    const result1 = await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    failures.push(...result1.failures);
+    now += 61_000;
+    const result2 = await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    failures.push(...result2.failures);
+    expect(f.listCallCount() - baseline).toBe(3); // tick 1's census, tick 2's census, A's precheck — B's own precheck never ran
+    expect(failures.length).toBe(1); // only A's failed precheck is recorded; B was never attempted at all, so it generates no failure of its own
+    expect(onStopped).not.toContain(keyA);
+    expect(onStopped).not.toContain(keyB); // the showstopper itself: B must not be stopped/reported on grace from before the failed snapshot
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 3: both A and B missing again, but only as FRESH first
+    // observations (the throw reset the WHOLE guard) — neither is
+    // eligible yet, so no precheck/stop is attempted for either.
+    expect(f.listCallCount() - baseline).toBe(4);
+    expect(onStopped).not.toContain(keyA);
+    expect(onStopped).not.toContain(keyB);
+
+    now += 61_000;
+    await reconcileDisabledRules(herd, () => true, (id) => { onStopped.push(id); }, () => now);
+    // Tick 4: both A and B complete their own SECOND fresh consecutive
+    // observation, each independently spanning >=60s — only now is either
+    // stop actually attempted, and both are: `herd.stop()` runs for both
+    // A and B (proving each independently earned its own fresh grace, not
+    // reused pre-failure progress). Only B's report actually fires —
+    // A's own postcheck runs while B is still mid-cleanup in this same
+    // tick (processing is sequential), so A's postcheck sees `complete:
+    // false` and conservatively suppresses the report, exactly like the
+    // pre-existing "uncertain postcheck never reports" test above. That
+    // suppression is this test's existing, intentional, unrelated
+    // conservative behaviour — not something this fix changes — so this
+    // test asserts the stop RPC itself ran for A (the thing actually at
+    // stake: did A's stale grace get reused, or did it restart fresh?),
+    // not that A's report fired in the exact same tick as B's.
+    expect(stopCalls).toContain(keyA);
+    expect(stopCalls).toContain(keyB);
+    expect(onStopped).toContain(keyB);
+  });
 });
